@@ -1,0 +1,473 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Camera, ChevronDown, Clock, X } from 'lucide-react';
+import {
+  AnnotationShape,
+  AppTab,
+  CAPTURE_DELAY_OPTIONS,
+  CaptureDelaySeconds,
+  SavedSnip,
+} from './types';
+import { createStarterPreviewDataUrl } from './services/annotationRenderer';
+import { captureSystemScreen, getImageDimensions } from './services/captureService';
+import AnnotationEditor from './components/AnnotationEditor';
+import DemoSandbox from './components/DemoSandbox';
+import EmbedConfigurator from './components/EmbedConfigurator';
+
+const STORAGE_KEY = 'snipmark_saved_snips_v1';
+
+interface ToastState {
+  id: number;
+  message: string;
+  tone: 'neutral' | 'success' | 'error';
+}
+
+export default function App() {
+  const isEmbedMode = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('mode') === 'embed';
+  }, []);
+
+  const [activeTab, setActiveTab] = useState<AppTab>('editor');
+  const [sourceDataUrl, setSourceDataUrl] = useState<string>('');
+  const [imageWidth, setImageWidth] = useState<number>(1120);
+  const [imageHeight, setImageHeight] = useState<number>(680);
+  const [snipTitle, setSnipTitle] = useState<string>('Ukázkový výstřižek · FakturacePlus');
+  const [shapes, setShapes] = useState<AnnotationShape[]>([]);
+  const [savedSnips, setSavedSnips] = useState<SavedSnip[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [captureDelay, setCaptureDelay] = useState<CaptureDelaySeconds>(0);
+  const [captureCountdown, setCaptureCountdown] = useState<number | null>(null);
+  const [delayMenuOpen, setDelayMenuOpen] = useState<boolean>(false);
+  const captureAbortRef = useRef<AbortController | null>(null);
+  const delayMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const notify = useCallback(
+    (message: string, tone: 'neutral' | 'success' | 'error' = 'neutral') => {
+      const id = Date.now();
+      setToast({ id, message, tone });
+      setTimeout(() => {
+        setToast((cur) => (cur && cur.id === id ? null : cur));
+      }, 3200);
+    },
+    []
+  );
+
+  // Inicializace výchozího snímku v samostatném režimu
+  useEffect(() => {
+    if (isEmbedMode) return;
+    const starter = createStarterPreviewDataUrl();
+    setSourceDataUrl(starter.dataUrl);
+    setImageWidth(starter.width);
+    setImageHeight(starter.height);
+    setShapes(starter.starterShapes);
+  }, [isEmbedMode]);
+
+  // Naslouchání na postMessage při spuštění v embed <iframe> režimu
+  useEffect(() => {
+    if (!isEmbedMode) return;
+
+    const handleMessage = async (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'LOAD_SCREENSHOT' && typeof msg.dataUrl === 'string') {
+        try {
+          const dims = await getImageDimensions(msg.dataUrl);
+          setSourceDataUrl(msg.dataUrl);
+          setImageWidth(dims.width);
+          setImageHeight(dims.height);
+          setSnipTitle(typeof msg.title === 'string' ? msg.title : 'Výstřižek aplikace');
+          setShapes(Array.isArray(msg.shapes) ? msg.shapes : []);
+        } catch {
+          notify('Nepodařilo se načíst snímek z nadřazené aplikace.', 'error');
+        }
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: 'SNIPMARK_READY' }, '*');
+    }
+    return () => window.removeEventListener('message', handleMessage);
+  }, [isEmbedMode, notify]);
+
+  // Synchronizace historie do localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(savedSnips.slice(0, 12)));
+    } catch {
+      // Pokud je localStorage plné, ponecháme historii v paměti
+    }
+  }, [savedSnips]);
+
+  const handleReplaceImage = useCallback(
+    (dataUrl: string, width: number, height: number, title?: string) => {
+      setSourceDataUrl(dataUrl);
+      setImageWidth(width);
+      setImageHeight(height);
+      if (title) setSnipTitle(title);
+      setShapes([]);
+    },
+    []
+  );
+
+  // Zavření nabídky zpoždění kliknutím mimo a zrušení odpočtu klávesou Escape
+  useEffect(() => {
+    const handlePointerDown = (event: MouseEvent) => {
+      if (delayMenuRef.current && !delayMenuRef.current.contains(event.target as Node)) {
+        setDelayMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (captureAbortRef.current) {
+          captureAbortRef.current.abort();
+        }
+        setDelayMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      captureAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleSystemCapture = useCallback(async () => {
+    if (captureAbortRef.current) {
+      captureAbortRef.current.abort();
+      return;
+    }
+
+    setDelayMenuOpen(false);
+    const controller = new AbortController();
+    captureAbortRef.current = controller;
+
+    try {
+      const shot = await captureSystemScreen({
+        delaySeconds: captureDelay,
+        onCountdownTick: setCaptureCountdown,
+        signal: controller.signal,
+      });
+      setSourceDataUrl(shot.dataUrl);
+      setImageWidth(shot.width);
+      setImageHeight(shot.height);
+      setSnipTitle(`Snímek obrazovky · ${new Date().toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' })}`);
+      setShapes([]);
+      setActiveTab('editor');
+      notify(`Obrazovka zachycena (${shot.width} × ${shot.height} px).`, 'success');
+    } catch (err) {
+      if (err instanceof Error && err.name === 'CaptureCancelledError') {
+        notify('Odpočet zachycení byl zrušen.');
+      } else {
+        const message =
+          err instanceof Error && err.name === 'NotAllowedError'
+            ? 'Výběr obrazovky byl zrušen.'
+            : 'Snímání obrazovky není v tomto kontextu povoleno — vyzkoušejte Ukázkovou aplikaci nebo vložení Ctrl+V.';
+        notify(message, 'error');
+      }
+    } finally {
+      if (captureAbortRef.current === controller) {
+        captureAbortRef.current = null;
+      }
+      setCaptureCountdown(null);
+    }
+  }, [captureDelay, notify]);
+
+  const handleSaveSnip = useCallback(
+    (previewDataUrl: string) => {
+      if (!sourceDataUrl) return;
+      const entry: SavedSnip = {
+        id: `snip-${Date.now()}`,
+        title: snipTitle,
+        createdAt: new Date().toLocaleTimeString('cs-CZ', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        sourceDataUrl,
+        previewDataUrl,
+        width: imageWidth,
+        height: imageHeight,
+        shapes: structuredClone(shapes),
+      };
+      setSavedSnips((prev) => [entry, ...prev.slice(0, 11)]);
+      notify('Výstřižek byl uložen do historie.', 'success');
+    },
+    [sourceDataUrl, snipTitle, imageWidth, imageHeight, shapes, notify]
+  );
+
+  const handleLoadSnip = useCallback(
+    (snip: SavedSnip) => {
+      setSourceDataUrl(snip.sourceDataUrl);
+      setImageWidth(snip.width);
+      setImageHeight(snip.height);
+      setSnipTitle(snip.title);
+      setShapes(structuredClone(snip.shapes));
+      setActiveTab('editor');
+      notify(`Načten uložený výstřižek „${snip.title}“.`);
+    },
+    [notify]
+  );
+
+  const handleDeleteSnip = useCallback((id: string) => {
+    setSavedSnips((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleCloseEmbed = useCallback(() => {
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: 'CLOSE_ANNOTATOR' }, '*');
+    }
+  }, []);
+
+  if (isEmbedMode) {
+    return (
+      <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50">
+        {sourceDataUrl ? (
+          <AnnotationEditor
+            sourceDataUrl={sourceDataUrl}
+            imageWidth={imageWidth}
+            imageHeight={imageHeight}
+            snipTitle={snipTitle}
+            shapes={shapes}
+            onShapesChange={setShapes}
+            onReplaceImage={handleReplaceImage}
+            onSystemCapture={handleSystemCapture}
+            captureDelay={captureDelay}
+            onCaptureDelayChange={setCaptureDelay}
+            captureCountdown={captureCountdown}
+            onNotify={notify}
+            savedSnips={savedSnips}
+            onSaveSnip={handleSaveSnip}
+            onLoadSnip={handleLoadSnip}
+            onDeleteSnip={handleDeleteSnip}
+            isEmbedMode
+            onCloseEmbed={handleCloseEmbed}
+          />
+        ) : (
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="text-center space-y-2">
+              <p className="text-sm font-semibold text-slate-900">
+                Čekání na snímek z nadřazené aplikace...
+              </p>
+              <p className="text-xs text-slate-500">
+                Odesílá se událost SNIPMARK_READY přes postMessage.
+              </p>
+            </div>
+          </div>
+        )}
+        {toast && <ToastBanner toast={toast} />}
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
+      {/* Horní navigační lišta — přesně 3 zóny */}
+      <header className="h-14 px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-8 shrink-0">
+        {/* Zóna 1: Název aplikace */}
+        <a
+          href="#editor"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('editor');
+          }}
+          className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+        >
+          SnipMark
+        </a>
+
+        {/* Zóna 2: Navigační odkazy */}
+        <nav aria-label="Hlavní navigace" className="flex items-center gap-6 text-sm font-medium">
+          {(
+            [
+              ['editor', 'Editor'],
+              ['sandbox', 'Ukázková aplikace'],
+              ['embed', 'Napojení'],
+            ] as const
+          ).map(([tabId, label]) => {
+            const active = activeTab === tabId;
+            return (
+              <button
+                key={tabId}
+                type="button"
+                onClick={() => setActiveTab(tabId)}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'border-blue-600 text-slate-900 font-semibold'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Zóna 3: Jedna primární akce s voličem zpoždění */}
+        <div ref={delayMenuRef} className="relative flex items-center shrink-0">
+          <div className="inline-flex items-stretch rounded-lg shadow-xs">
+            <button
+              type="button"
+              onClick={handleSystemCapture}
+              title={
+                captureCountdown !== null
+                  ? 'Kliknutím zrušíte odpočet (nebo stiskněte Esc)'
+                  : captureDelay > 0
+                  ? `Zachytit obrazovku se zpožděním ${captureDelay} s`
+                  : 'Zachytit obrazovku okamžitě'
+              }
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer rounded-l-lg ${
+                captureCountdown !== null
+                  ? 'bg-amber-600 hover:bg-amber-700'
+                  : 'bg-blue-600 hover:bg-blue-700'
+              }`}
+            >
+              {captureCountdown !== null ? (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-white animate-pulse" aria-hidden="true" />
+                  <span className="font-mono tabular-nums">Fotím za {captureCountdown} s</span>
+                  <X className="w-3.5 h-3.5 opacity-85" />
+                </>
+              ) : (
+                <>
+                  <Camera className="w-3.5 h-3.5" />
+                  Nový výstřižek
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={captureCountdown !== null}
+              onClick={() => setDelayMenuOpen((open) => !open)}
+              aria-haspopup="menu"
+              aria-expanded={delayMenuOpen}
+              aria-label={`Zpoždění snímku: ${captureDelay} sekund`}
+              title="Nastavit zpoždění snímku (pro zachycení tooltipů a hover stavů)"
+              className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-white border-l transition-colors whitespace-nowrap shrink-0 rounded-r-lg cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                captureCountdown !== null
+                  ? 'bg-amber-600 border-amber-500/50'
+                  : 'bg-blue-600 hover:bg-blue-700 border-blue-500/60'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span className="font-mono tabular-nums">{captureDelay}s</span>
+              <ChevronDown className="w-3 h-3 opacity-80" />
+            </button>
+          </div>
+
+          {delayMenuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 top-full mt-1.5 w-44 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-40"
+            >
+              <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
+                Zpoždění snímku
+              </div>
+              {CAPTURE_DELAY_OPTIONS.map((sec) => {
+                const active = captureDelay === sec;
+                return (
+                  <button
+                    key={sec}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    onClick={() => {
+                      setCaptureDelay(sec);
+                      setDelayMenuOpen(false);
+                    }}
+                    className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-blue-50 text-blue-700 font-semibold'
+                        : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span>{sec === 0 ? 'Okamžitě' : `Za ${sec} sekund`}</span>
+                    <span className="font-mono tabular-nums text-[11px] opacity-80">{sec} s</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Obsah zvoleného zobrazení */}
+      <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        {activeTab === 'editor' && sourceDataUrl && (
+          <AnnotationEditor
+            sourceDataUrl={sourceDataUrl}
+            imageWidth={imageWidth}
+            imageHeight={imageHeight}
+            snipTitle={snipTitle}
+            shapes={shapes}
+            onShapesChange={setShapes}
+            onReplaceImage={handleReplaceImage}
+            onSystemCapture={handleSystemCapture}
+            captureDelay={captureDelay}
+            onCaptureDelayChange={setCaptureDelay}
+            captureCountdown={captureCountdown}
+            onNotify={notify}
+            savedSnips={savedSnips}
+            onSaveSnip={handleSaveSnip}
+            onLoadSnip={handleLoadSnip}
+            onDeleteSnip={handleDeleteSnip}
+          />
+        )}
+
+        {activeTab === 'sandbox' && (
+          <DemoSandbox
+            onCapturedToEditor={(dataUrl, width, height, title, incomingShapes) => {
+              setSourceDataUrl(dataUrl);
+              setImageWidth(width);
+              setImageHeight(height);
+              setSnipTitle(title);
+              setShapes(incomingShapes ?? []);
+              setActiveTab('editor');
+            }}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'embed' && <EmbedConfigurator onNotify={notify} />}
+      </main>
+
+      {toast && <ToastBanner toast={toast} />}
+    </div>
+  );
+}
+
+function ToastBanner({ toast }: { toast: ToastState }) {
+  const toneClasses =
+    toast.tone === 'success'
+      ? 'bg-slate-900 text-white border-emerald-500/40'
+      : toast.tone === 'error'
+      ? 'bg-rose-950 text-rose-50 border-rose-500/40'
+      : 'bg-slate-900 text-white border-slate-700';
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-lg border text-xs font-medium shadow-lg transition-opacity ${toneClasses}`}
+    >
+      {toast.message}
+    </div>
+  );
+}

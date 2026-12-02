@@ -1,0 +1,109 @@
+export type AnnotationTool =
+  | 'select'
+  | 'crop'
+  | 'arrow'
+  | 'blur'
+  | 'rect'
+  | 'highlighter'
+  | 'pen'
+  | 'textbox'
+  | 'pin'
+  | 'eraser';
+
+export type BlurStyleMode = 'gaussian' | 'pixelate';
+
+export interface AnnotationPoint {
+  x: number;
+  y: number;
+}
+
+export interface TextBoxTextBlock {
+  id: string;
+  kind: 'text';
+  text: string;
+}
+
+export interface TextBoxImageBlock {
+  id: string;
+  kind: 'image';
+  dataUrl: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  displayWidth: number;
+  displayHeight: number;
+  crop?: CropRect;
+}
+
+export type TextBoxBlock = TextBoxTextBlock | TextBoxImageBlock;
+
+export interface AnnotationShape {
+  id: string;
+  type: 'pen' | 'highlighter' | 'rect' | 'textbox' | 'arrow' | 'blur' | 'pin';
+  color: string;
+  strokeWidth: number;
+  scale?: number;
+  // Volná kresba (pen / highlighter)
+  points?: AnnotationPoint[];
+  // Obdélník (rect), textové pole (textbox) a rozmazání (blur)
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  blurRadius?: number;
+  blurMode?: BlurStyleMode;
+  text?: string;
+  blocks?: TextBoxBlock[];
+  fontSize?: number;
+  // Šipka (arrow) využívá x, y jako začátek a arrowEndX, arrowEndY jako hrot
+  // Číslovač (pin — kolečko s číslem a volitelným směrovým ukazatelem)
+  pinNumber?: number;
+  radius?: number;
+  arrowEndX?: number;
+  arrowEndY?: number;
+  noteText?: string;
+}
+
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SavedSnip {
+  id: string;
+  title: string;
+  createdAt: string;
+  sourceDataUrl: string;
+  previewDataUrl: string;
+  width: number;
+  height: number;
+  shapes: AnnotationShape[];
+}
+
+export type AppTab = 'editor' | 'sandbox' | 'embed';
+
+export type ExportFormat = 'image/png' | 'image/jpeg';
+
+export type EmbedButtonSize = 'compact' | 'medium' | 'large';
+
+export type CaptureDelaySeconds = 0 | 3 | 5 | 10;
+
+export const CAPTURE_DELAY_OPTIONS: CaptureDelaySeconds[] = [0, 3, 5, 10];
+
+export interface EmbedConfig {
+  position: 'bottom-right' | 'bottom-left' | 'top-right' | 'custom';
+  buttonLabel: string;
+  buttonSize: EmbedButtonSize;
+  shortcut: string;
+  accentColor: string;
+  captureDelay: CaptureDelaySeconds;
+  showLiveButton: boolean;
+}

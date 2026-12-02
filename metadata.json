@@ -1,0 +1,8 @@
+{
+  "name": "SnipMark",
+  "description": "Pokročilá anotační aplikace pro výstřižky obrazovky s nástrojem rozmazání, ukazovací šipkou, ořezem a embed vrstvou pro vložení do webových aplikací.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
