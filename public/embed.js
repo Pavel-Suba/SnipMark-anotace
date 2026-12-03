@@ -1174,6 +1174,22 @@
     }
   }
 
+  function showStandaloneToast(text) {
+    if (!document.body) return;
+    var el = document.createElement('div');
+    el.setAttribute('data-snipmark-ignore', 'true');
+    el.textContent = text;
+    el.style.cssText =
+      'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:2147483647;padding:8px 14px;border-radius:8px;background:#0f172a;color:#fff;border:1px solid rgba(52,211,153,0.45);font-family:system-ui,-apple-system,sans-serif;font-size:12px;font-weight:600;box-shadow:0 8px 24px rgba(15,23,42,0.35);opacity:1;pointer-events:none;transition:opacity 180ms ease;';
+    document.body.appendChild(el);
+    setTimeout(function () {
+      el.style.opacity = '0';
+      setTimeout(function () {
+        if (el.parentNode) el.parentNode.removeChild(el);
+      }, 220);
+    }, 2400);
+  }
+
   function showLiveToast(text, isError) {
     if (!liveState || !liveState.toastEl) return;
     var el = liveState.toastEl;
@@ -2140,8 +2156,9 @@
     }
   }
 
-  function submitLiveHostSave() {
+  function submitLiveHostSave(closeAfterSave) {
     if (!liveState || liveState.isExporting || liveState.isSavingToHost) return;
+    var shouldClose = Boolean(closeAfterSave);
     closeLiveTextEditor(true);
     var noteVal = liveState.saveNoteInput ? liveState.saveNoteInput.value.trim() : '';
     liveState.saveDraftNote = noteVal;
@@ -2151,9 +2168,16 @@
       liveState.savePopoverErrorEl.style.display = 'none';
       liveState.savePopoverErrorEl.textContent = '';
     }
+    if (liveState.saveCancelBtn) {
+      liveState.saveCancelBtn.disabled = true;
+    }
     if (liveState.saveSubmitBtn) {
       liveState.saveSubmitBtn.disabled = true;
-      liveState.saveSubmitBtn.textContent = 'Ukládám…';
+      liveState.saveSubmitBtn.textContent = shouldClose ? 'Uložit' : 'Ukládám…';
+    }
+    if (liveState.saveCloseSubmitBtn) {
+      liveState.saveCloseSubmitBtn.disabled = true;
+      liveState.saveCloseSubmitBtn.textContent = shouldClose ? 'Ukládám…' : 'Uložit a zavřít';
     }
     if (liveState.hostSaveBtn) {
       liveState.hostSaveBtn.disabled = true;
@@ -2177,7 +2201,12 @@
           liveState.saveDraftNote = '';
           if (liveState.saveNoteInput) liveState.saveNoteInput.value = '';
           closeLiveSavePopover();
-          showLiveToast('Uloženo do aplikace.', false);
+          if (shouldClose) {
+            closeLiveOverlay();
+            showStandaloneToast('Uloženo do aplikace.');
+          } else {
+            showLiveToast('Uloženo do aplikace.', false);
+          }
         } else {
           var errMsg = (ack && ack.error) || 'Uložení do aplikace se nezdařilo.';
           if (liveState.savePopoverErrorEl) {
@@ -2201,9 +2230,16 @@
         if (!liveState) return;
         liveState.isSavingToHost = false;
         liveState.isExporting = false;
+        if (liveState.saveCancelBtn) {
+          liveState.saveCancelBtn.disabled = false;
+        }
         if (liveState.saveSubmitBtn) {
           liveState.saveSubmitBtn.disabled = false;
-          liveState.saveSubmitBtn.textContent = 'Odeslat';
+          liveState.saveSubmitBtn.textContent = 'Uložit';
+        }
+        if (liveState.saveCloseSubmitBtn) {
+          liveState.saveCloseSubmitBtn.disabled = false;
+          liveState.saveCloseSubmitBtn.textContent = 'Uložit a zavřít';
         }
         if (liveState.hostSaveBtn) {
           liveState.hostSaveBtn.disabled = false;
@@ -2470,7 +2506,7 @@
     var savePopoverEl = document.createElement('div');
     savePopoverEl.setAttribute('data-snipmark-ignore', 'true');
     savePopoverEl.style.cssText =
-      'position:fixed;display:none;width:310px;max-width:calc(100vw - 16px);z-index:2147483647;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px;box-shadow:0 16px 36px rgba(15,23,42,0.45);box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif;';
+      'position:fixed;display:none;width:392px;max-width:calc(100vw - 16px);z-index:2147483647;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px;box-shadow:0 16px 36px rgba(15,23,42,0.45);box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif;';
     savePopoverEl.addEventListener('pointerdown', function (e) {
       e.stopPropagation();
     });
@@ -2478,7 +2514,7 @@
       e.stopPropagation();
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        submitLiveHostSave();
+        submitLiveHostSave(false);
       } else if (e.key === 'Escape') {
         e.preventDefault();
         if (!liveState || !liveState.isSavingToHost) {
@@ -2518,13 +2554,13 @@
     popFooter.appendChild(popHint);
 
     var popBtns = document.createElement('div');
-    popBtns.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+    popBtns.style.cssText = 'display:inline-flex;align-items:center;gap:6px;flex-shrink:0;';
 
     var saveCancelBtn = document.createElement('button');
     saveCancelBtn.type = 'button';
     saveCancelBtn.textContent = 'Zrušit';
     saveCancelBtn.style.cssText =
-      'padding:6px 10px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:12px;font-weight:500;cursor:pointer;';
+      'padding:6px 10px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;flex-shrink:0;';
     saveCancelBtn.addEventListener('click', function () {
       if (liveState && liveState.isSavingToHost) return;
       closeLiveSavePopover();
@@ -2533,11 +2569,23 @@
 
     var saveSubmitBtn = document.createElement('button');
     saveSubmitBtn.type = 'button';
-    saveSubmitBtn.textContent = 'Odeslat';
+    saveSubmitBtn.textContent = 'Uložit';
     saveSubmitBtn.style.cssText =
-      'padding:6px 12px;border-radius:7px;border:none;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;';
-    saveSubmitBtn.addEventListener('click', submitLiveHostSave);
+      'padding:6px 10px;border-radius:7px;border:1px solid #475569;background:#334155;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;flex-shrink:0;';
+    saveSubmitBtn.addEventListener('click', function () {
+      submitLiveHostSave(false);
+    });
     popBtns.appendChild(saveSubmitBtn);
+
+    var saveCloseSubmitBtn = document.createElement('button');
+    saveCloseSubmitBtn.type = 'button';
+    saveCloseSubmitBtn.textContent = 'Uložit a zavřít';
+    saveCloseSubmitBtn.style.cssText =
+      'padding:6px 12px;border-radius:7px;border:none;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;flex-shrink:0;';
+    saveCloseSubmitBtn.addEventListener('click', function () {
+      submitLiveHostSave(true);
+    });
+    popBtns.appendChild(saveCloseSubmitBtn);
 
     popFooter.appendChild(popBtns);
     savePopoverEl.appendChild(popFooter);
@@ -2570,7 +2618,9 @@
       savePopoverOpen: false,
       saveNoteInput: saveNoteInput,
       savePopoverErrorEl: savePopoverErrorEl,
+      saveCancelBtn: saveCancelBtn,
       saveSubmitBtn: saveSubmitBtn,
+      saveCloseSubmitBtn: saveCloseSubmitBtn,
       saveDraftNote: '',
       isSavingToHost: false,
       toastEl: toastEl,

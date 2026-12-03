@@ -24,7 +24,6 @@ import {
   Plus,
   Redo2,
   Save,
-  Send,
   Square,
   Trash2,
   Undo2,
@@ -215,6 +214,7 @@ export default function AnnotationEditor({
   const [hostSavePopoverOpen, setHostSavePopoverOpen] = useState<boolean>(false);
   const [hostSaveNote, setHostSaveNote] = useState<string>('');
   const [hostSavePending, setHostSavePending] = useState<boolean>(false);
+  const [hostSaveAction, setHostSaveAction] = useState<'save' | 'save-close' | null>(null);
   const [hostSaveError, setHostSaveError] = useState<string | null>(null);
   const hostSaveWrapRef = useRef<HTMLDivElement | null>(null);
   const hostSaveTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1187,12 +1187,13 @@ export default function AnnotationEditor({
     }, 20);
   };
 
-  const handleSubmitHostSave = async () => {
+  const handleSubmitHostSave = async (closeAfterSave = false) => {
     if (!onHostSave || hostSavePending) return;
     const img = sourceImgRef.current;
     if (!img) return;
     setEditingTextBoxId(null);
     setHostSavePending(true);
+    setHostSaveAction(closeAfterSave ? 'save-close' : 'save');
     setHostSaveError(null);
     try {
       const imageDataUrl = exportAnnotatedCanvas(img, shapes, cropRect, 'image/png');
@@ -1210,6 +1211,10 @@ export default function AnnotationEditor({
         setHostSaveNote('');
         setHostSavePopoverOpen(false);
         onNotify('Uloženo do aplikace.', 'success');
+        if (closeAfterSave) {
+          handleSaveToHistory();
+          onCloseEmbed?.();
+        }
       } else {
         const msg = result.error || 'Uložení do aplikace se nezdařilo.';
         setHostSaveError(msg);
@@ -1221,6 +1226,7 @@ export default function AnnotationEditor({
       onNotify(msg, 'error');
     } finally {
       setHostSavePending(false);
+      setHostSaveAction(null);
     }
   };
 
@@ -1791,13 +1797,13 @@ export default function AnnotationEditor({
                     e.stopPropagation();
                     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                       e.preventDefault();
-                      handleSubmitHostSave();
+                      handleSubmitHostSave(false);
                     } else if (e.key === 'Escape') {
                       e.preventDefault();
                       if (!hostSavePending) setHostSavePopoverOpen(false);
                     }
                   }}
-                  className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-24px)] bg-white border border-slate-200 rounded-xl shadow-lg p-3.5 z-50 text-slate-900"
+                  className="absolute right-0 top-full mt-2 w-[400px] max-w-[calc(100vw-24px)] bg-white border border-slate-200 rounded-xl shadow-lg p-3.5 z-50 text-slate-900"
                 >
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="text-xs font-semibold text-slate-900">
@@ -1823,28 +1829,41 @@ export default function AnnotationEditor({
                   )}
 
                   <div className="mt-2.5 flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-slate-500">Ctrl+Enter uloží</span>
-                    <div className="inline-flex items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500 whitespace-nowrap">Ctrl+Enter uloží</span>
+                    <div className="inline-flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         disabled={hostSavePending}
                         onClick={() => setHostSavePopoverOpen(false)}
-                        className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50"
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         Zrušit
                       </button>
                       <button
                         type="button"
                         disabled={hostSavePending}
-                        onClick={handleSubmitHostSave}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer disabled:opacity-60"
+                        onClick={() => handleSubmitHostSave(false)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
-                        {hostSavePending ? (
+                        {hostSaveAction === 'save' ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
-                          <Send className="w-3.5 h-3.5" />
+                          <Save className="w-3.5 h-3.5" />
                         )}
-                        {hostSavePending ? 'Ukládám…' : 'Odeslat'}
+                        {hostSaveAction === 'save' ? 'Ukládám…' : 'Uložit'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={hostSavePending}
+                        onClick={() => handleSubmitHostSave(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                      >
+                        {hostSaveAction === 'save-close' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Check className="w-3.5 h-3.5" />
+                        )}
+                        {hostSaveAction === 'save-close' ? 'Ukládám…' : 'Uložit a zavřít'}
                       </button>
                     </div>
                   </div>

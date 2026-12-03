@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   ArrowUpRight,
+  Check,
   Copy,
   Crop,
   Download,
@@ -16,7 +17,6 @@ import {
   Pencil,
   Plus,
   Save,
-  Send,
   Square,
   Trash2,
   X,
@@ -126,6 +126,7 @@ export default function LivePageOverlay({
   const [hostSavePopoverOpen, setHostSavePopoverOpen] = useState<boolean>(false);
   const [hostSaveNote, setHostSaveNote] = useState<string>('');
   const [hostSavePending, setHostSavePending] = useState<boolean>(false);
+  const [hostSaveAction, setHostSaveAction] = useState<'save' | 'save-close' | null>(null);
   const [hostSaveError, setHostSaveError] = useState<string | null>(null);
   const [layerSize, setLayerSize] = useState<{ width: number; height: number }>({
     width: 960,
@@ -269,13 +270,18 @@ export default function LivePageOverlay({
   }, [shapes, draftShape, cropRect, draftCrop, selectedShapeId, editingTextBoxId, layerSize]);
 
   const bakeAndExport = useCallback(
-    async (mode: 'editor' | 'save' | 'copy' | 'host-save', noteOverride?: string) => {
+    async (
+      mode: 'editor' | 'save' | 'copy' | 'host-save',
+      noteOverride?: string,
+      closeAfterSave = false
+    ) => {
       const el = targetElementRef.current;
       if (!el || isExporting) return;
       setEditingTextBoxId(null);
       setIsExporting(true);
       if (mode === 'host-save') {
         setHostSavePending(true);
+        setHostSaveAction(closeAfterSave ? 'save-close' : 'save');
         setHostSaveError(null);
       }
       try {
@@ -381,6 +387,9 @@ export default function LivePageOverlay({
             setHostSaveNote('');
             setHostSavePopoverOpen(false);
             onNotify('Uloženo do aplikace.', 'success');
+            if (closeAfterSave) {
+              onClose();
+            }
           } else {
             const errMsg = res.error || 'Uložení do aplikace se nezdařilo.';
             setHostSaveError(errMsg);
@@ -408,7 +417,10 @@ export default function LivePageOverlay({
         onNotify(errMsg, 'error');
       } finally {
         setIsExporting(false);
-        if (mode === 'host-save') setHostSavePending(false);
+        if (mode === 'host-save') {
+          setHostSavePending(false);
+          setHostSaveAction(null);
+        }
       }
     },
     [
@@ -1574,13 +1586,13 @@ export default function LivePageOverlay({
                   e.stopPropagation();
                   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                     e.preventDefault();
-                    bakeAndExport('host-save', hostSaveNote);
+                    bakeAndExport('host-save', hostSaveNote, false);
                   } else if (e.key === 'Escape') {
                     e.preventDefault();
                     if (!hostSavePending) setHostSavePopoverOpen(false);
                   }
                 }}
-                className="absolute right-0 top-full mt-2 w-80 max-w-[90vw] bg-slate-900 text-slate-100 border border-slate-700 rounded-xl shadow-xl p-3 z-50"
+                className="absolute right-0 top-full mt-2 w-[400px] max-w-[94vw] bg-slate-900 text-slate-100 border border-slate-700 rounded-xl shadow-xl p-3 z-50"
               >
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-xs font-semibold text-white">Poznámka ke snímku</span>
@@ -1601,28 +1613,41 @@ export default function LivePageOverlay({
                   </div>
                 )}
                 <div className="mt-2.5 flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-slate-400">Ctrl+Enter uloží</span>
-                  <div className="inline-flex items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400 whitespace-nowrap">Ctrl+Enter uloží</span>
+                  <div className="inline-flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       disabled={hostSavePending}
                       onClick={() => setHostSavePopoverOpen(false)}
-                      className="px-2.5 py-1.5 text-xs font-medium text-slate-300 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg cursor-pointer disabled:opacity-50"
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-300 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
                       Zrušit
                     </button>
                     <button
                       type="button"
                       disabled={hostSavePending}
-                      onClick={() => bakeAndExport('host-save', hostSaveNote)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer disabled:opacity-60"
+                      onClick={() => bakeAndExport('host-save', hostSaveNote, false)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
                     >
-                      {hostSavePending ? (
+                      {hostSaveAction === 'save' ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Send className="w-3.5 h-3.5" />
+                        <Save className="w-3.5 h-3.5" />
                       )}
-                      {hostSavePending ? 'Ukládám…' : 'Odeslat'}
+                      {hostSaveAction === 'save' ? 'Ukládám…' : 'Uložit'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={hostSavePending}
+                      onClick={() => bakeAndExport('host-save', hostSaveNote, true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                    >
+                      {hostSaveAction === 'save-close' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                      {hostSaveAction === 'save-close' ? 'Ukládám…' : 'Uložit a zavřít'}
                     </button>
                   </div>
                 </div>
