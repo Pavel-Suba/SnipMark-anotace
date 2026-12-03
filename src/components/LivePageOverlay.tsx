@@ -216,7 +216,10 @@ export default function LivePageOverlay({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, layerSize.width, layerSize.height);
     const list = draftShape ? [...shapes, draftShape] : shapes;
-    drawAnnotationShapesOnContext(ctx, list, selectedShapeId, { isLiveOverlay: true });
+    drawAnnotationShapesOnContext(ctx, list, selectedShapeId, {
+      isLiveOverlay: true,
+      editingTextBoxId,
+    });
 
     const activeCrop = draftCrop ?? cropRect;
     if (activeCrop && activeCrop.width >= 4 && activeCrop.height >= 4) {
@@ -263,7 +266,7 @@ export default function LivePageOverlay({
       ctx.fillText(dimLabel, badgeX + 7, badgeY + 10);
       ctx.restore();
     }
-  }, [shapes, draftShape, cropRect, draftCrop, selectedShapeId, layerSize]);
+  }, [shapes, draftShape, cropRect, draftCrop, selectedShapeId, editingTextBoxId, layerSize]);
 
   const bakeAndExport = useCallback(
     async (mode: 'editor' | 'save' | 'copy' | 'host-save', noteOverride?: string) => {
@@ -424,25 +427,12 @@ export default function LivePageOverlay({
   );
 
   const handleOpenHostSavePopover = () => {
+    setEditingTextBoxId(null);
     if (hostSavePopoverOpen) {
       if (!hostSavePending) setHostSavePopoverOpen(false);
       return;
     }
     setHostSaveError(null);
-    if (!hostSaveNote.trim()) {
-      const collected: string[] = [];
-      for (const sh of shapesRef.current) {
-        if (sh.type === 'textbox') {
-          const txt = getTextBoxPlainText(getTextBoxBlocks(sh)).trim();
-          if (txt) collected.push(txt);
-        } else if (sh.type === 'pin' && sh.noteText?.trim()) {
-          collected.push(`${sh.pinNumber ?? 1}. ${sh.noteText.trim()}`);
-        }
-      }
-      if (collected.length > 0) {
-        setHostSaveNote(collected.join('\n'));
-      }
-    }
     setHostSavePopoverOpen(true);
     setTimeout(() => {
       hostSaveTextareaRef.current?.focus();

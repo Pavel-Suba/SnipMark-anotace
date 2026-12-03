@@ -349,8 +349,9 @@ export default function AnnotationEditor({
     const renderList = draftShape ? [...shapes, draftShape] : shapes;
     drawAnnotationShapesOnContext(ctx, renderList, selectedShapeId, {
       isLiveOverlay: false,
+      editingTextBoxId,
     });
-  }, [shapes, draftShape, selectedShapeId, imgLoadedVersion, imageWidth, imageHeight, textImgTick]);
+  }, [shapes, draftShape, selectedShapeId, editingTextBoxId, imgLoadedVersion, imageWidth, imageHeight, textImgTick]);
 
   const insertImageBlobIntoTextBox = useCallback(
     async (
@@ -1174,25 +1175,12 @@ export default function AnnotationEditor({
   };
 
   const handleOpenHostSavePopover = () => {
+    setEditingTextBoxId(null);
     if (hostSavePopoverOpen) {
       if (!hostSavePending) setHostSavePopoverOpen(false);
       return;
     }
     setHostSaveError(null);
-    if (!hostSaveNote.trim()) {
-      const collected: string[] = [];
-      for (const sh of shapes) {
-        if (sh.type === 'textbox') {
-          const txt = getTextBoxPlainText(getTextBoxBlocks(sh)).trim();
-          if (txt) collected.push(txt);
-        } else if (sh.type === 'pin' && sh.noteText?.trim()) {
-          collected.push(`${sh.pinNumber ?? 1}. ${sh.noteText.trim()}`);
-        }
-      }
-      if (collected.length > 0) {
-        setHostSaveNote(collected.join('\n'));
-      }
-    }
     setHostSavePopoverOpen(true);
     setTimeout(() => {
       hostSaveTextareaRef.current?.focus();

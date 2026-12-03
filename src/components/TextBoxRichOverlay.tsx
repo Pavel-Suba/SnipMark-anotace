@@ -181,8 +181,14 @@ function AutoResizeTextarea({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.max(Math.round(fontSize * 1.45), el.scrollHeight)}px`;
+    const syncHeight = () => {
+      el.style.height = 'auto';
+      el.style.height = `${Math.max(Math.round(fontSize * 1.45), el.scrollHeight)}px`;
+    };
+    syncHeight();
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [value, fontSize]);
 
   return (
@@ -217,7 +223,11 @@ function AutoResizeTextarea({
           e.currentTarget.selectionStart ?? value.length
         );
       }}
-      style={{ fontSize, lineHeight: 1.35 }}
+      style={{
+        fontSize,
+        lineHeight: 1.35,
+        fontFamily: '"DM Sans", system-ui, -apple-system, sans-serif',
+      }}
       className="block w-full p-0 bg-transparent text-slate-900 font-semibold border-0 focus:outline-none resize-none overflow-hidden placeholder:text-slate-400 placeholder:font-normal"
     />
   );
@@ -391,6 +401,22 @@ export function TextBoxInlineEditor({
   const padX = Math.max(6, Math.round(10 * zoom));
   const padY = Math.max(5, Math.round(8 * zoom));
 
+  // Při psaní nebo změně písma automaticky rozšiřuje výšku boxu tak, aby plátno po zavření text neořízlo
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const container = containerRef.current;
+      if (!container) return;
+      const neededCanvasH = Math.ceil(
+        (container.scrollHeight + borderPx * 2) / Math.max(0.25, zoom)
+      );
+      if (neededCanvasH > box.height + 2) {
+        onUpdateShape({ height: neededCanvasH }, false);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shape.text, shape.blocks, shape.fontSize, zoom, borderPx]);
+
   return (
     <div
       ref={containerRef}
@@ -410,7 +436,7 @@ export function TextBoxInlineEditor({
         borderWidth: borderPx,
         padding: `${padY}px ${padX}px`,
       }}
-      className="absolute z-30 bg-white/95 rounded-[6px] shadow-md flex flex-col gap-1.5 overflow-y-auto max-h-[420px]"
+      className="absolute z-30 bg-white rounded-[6px] shadow-md flex flex-col gap-1.5 overflow-y-auto max-h-[420px]"
     >
       {blocks.map((block, idx) => {
         if (block.kind === 'text') {

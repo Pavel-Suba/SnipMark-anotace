@@ -9,6 +9,7 @@ import {
 
 export interface RenderOptions {
   isLiveOverlay?: boolean;
+  editingTextBoxId?: string | null;
 }
 
 // Mezipaměť načtených obrázků pro synchronní vykreslování textových polí na 2D Canvas
@@ -268,85 +269,91 @@ export function drawAnnotationShapesOnContext(
         }
       }
 
-      // Pozadí textového boxu
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
-      roundRectPath(ctx, rx, ry, rw, rh, 6);
-      ctx.fill();
-      ctx.strokeStyle = shape.color;
-      ctx.lineWidth = Math.max(2, (shape.strokeWidth || 2.5) * scale);
-      ctx.stroke();
+      if (options?.editingTextBoxId !== shape.id) {
+        // Pozadí textového boxu
+        const strokeW = Math.max(2, (shape.strokeWidth || 2.5) * scale);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+        roundRectPath(ctx, rx, ry, rw, rh, 6);
+        ctx.fill();
+        ctx.strokeStyle = shape.color;
+        ctx.lineWidth = strokeW;
+        ctx.stroke();
 
-      // Vykreslení sekvence bloků textu a volitelného obrázku s ořezem uvnitř boxu
-      const blocks = getTextBoxBlocks(shape);
-      const padX = 10;
-      const padY = 8;
-      const innerW = Math.max(16, rw - padX * 2);
-      const innerBottom = ry + rh - padY;
-      const fontSize = Math.max(11, Math.round((shape.fontSize ?? 15) * scale));
-      const lineHeight = fontSize * 1.35;
-      let cursorY = ry + padY;
+        // Vykreslení sekvence bloků textu a volitelného obrázku s ořezem uvnitř boxu
+        const blocks = getTextBoxBlocks(shape);
+        const borderInset = Math.round(strokeW);
+        const padX = Math.max(6, Math.round(10 * scale));
+        const padY = Math.max(5, Math.round(8 * scale));
+        const contentX = rx + borderInset + padX;
+        const innerW = Math.max(16, rw - (borderInset + padX) * 2);
+        const innerBottom = ry + rh - (borderInset + padY);
+        const fontSize = Math.max(11, Math.round((shape.fontSize ?? 15) * scale));
+        const lineHeight = fontSize * 1.35;
+        let cursorY = ry + borderInset + padY;
 
-      ctx.save();
-      roundRectPath(ctx, rx + 2, ry + 2, Math.max(4, rw - 4), Math.max(4, rh - 4), 4);
-      ctx.clip();
+        ctx.save();
+        roundRectPath(ctx, rx + 2, ry + 2, Math.max(4, rw - 4), Math.max(4, rh - 4), 4);
+        ctx.clip();
 
-      for (const block of blocks) {
-        if (cursorY >= innerBottom) break;
+        for (const block of blocks) {
+          if (cursorY >= innerBottom) break;
 
-        if (block.kind === 'text') {
-          if (block.text.trim().length === 0) continue;
-          ctx.font = `600 ${fontSize}px "DM Sans", system-ui, sans-serif`;
-          ctx.fillStyle = '#0f172a';
-          ctx.textBaseline = 'top';
-          const nextY = drawWrappedText(
-            ctx,
-            block.text,
-            rx + padX,
-            cursorY,
-            innerW,
-            lineHeight,
-            Math.max(0, innerBottom - cursorY)
-          );
-          cursorY = nextY + 6;
-        } else if (block.kind === 'image') {
-          const dw = Math.max(16, block.displayWidth * scale);
-          const dh = Math.max(16, block.displayHeight * scale);
-          const drawW = Math.min(innerW, dw);
-          const drawH = dw > 0 ? dh * (drawW / dw) : dh;
-          const imgX = rx + padX;
-          const imgY = cursorY;
+          if (block.kind === 'text') {
+            if (block.text.trim().length === 0) continue;
+            ctx.font = `600 ${fontSize}px "DM Sans", system-ui, -apple-system, sans-serif`;
+            ctx.fillStyle = '#0f172a';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'top';
+            const nextY = drawWrappedText(
+              ctx,
+              block.text,
+              contentX,
+              cursorY,
+              innerW,
+              lineHeight,
+              Math.max(0, innerBottom - cursorY)
+            );
+            cursorY = nextY + 6;
+          } else if (block.kind === 'image') {
+            const dw = Math.max(16, block.displayWidth * scale);
+            const dh = Math.max(16, block.displayHeight * scale);
+            const drawW = Math.min(innerW, dw);
+            const drawH = dw > 0 ? dh * (drawW / dw) : dh;
+            const imgX = contentX;
+            const imgY = cursorY;
 
-          const cachedImg = getCachedTextBoxImage(block.dataUrl);
-          if (cachedImg) {
-            const sx = block.crop ? Math.max(0, block.crop.x) : 0;
-            const sy = block.crop ? Math.max(0, block.crop.y) : 0;
-            const sw = block.crop
-              ? Math.max(1, Math.min(cachedImg.naturalWidth - sx, block.crop.width))
-              : cachedImg.naturalWidth;
-            const sh = block.crop
-              ? Math.max(1, Math.min(cachedImg.naturalHeight - sy, block.crop.height))
-              : cachedImg.naturalHeight;
+            const cachedImg = getCachedTextBoxImage(block.dataUrl);
+            if (cachedImg) {
+              const sx = block.crop ? Math.max(0, block.crop.x) : 0;
+              const sy = block.crop ? Math.max(0, block.crop.y) : 0;
+              const sw = block.crop
+                ? Math.max(1, Math.min(cachedImg.naturalWidth - sx, block.crop.width))
+                : cachedImg.naturalWidth;
+              const sh = block.crop
+                ? Math.max(1, Math.min(cachedImg.naturalHeight - sy, block.crop.height))
+                : cachedImg.naturalHeight;
 
-            ctx.save();
-            roundRectPath(ctx, imgX, imgY, drawW, drawH, 4);
-            ctx.clip();
-            ctx.drawImage(cachedImg, sx, sy, sw, sh, imgX, imgY, drawW, drawH);
-            ctx.restore();
+              ctx.save();
+              roundRectPath(ctx, imgX, imgY, drawW, drawH, 4);
+              ctx.clip();
+              ctx.drawImage(cachedImg, sx, sy, sw, sh, imgX, imgY, drawW, drawH);
+              ctx.restore();
 
-            ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
-            ctx.lineWidth = 1;
-            roundRectPath(ctx, imgX, imgY, drawW, drawH, 4);
-            ctx.stroke();
-          } else {
-            ctx.fillStyle = '#f1f5f9';
-            roundRectPath(ctx, imgX, imgY, drawW, drawH, 4);
-            ctx.fill();
+              ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+              ctx.lineWidth = 1;
+              roundRectPath(ctx, imgX, imgY, drawW, drawH, 4);
+              ctx.stroke();
+            } else {
+              ctx.fillStyle = '#f1f5f9';
+              roundRectPath(ctx, imgX, imgY, drawW, drawH, 4);
+              ctx.fill();
+            }
+            cursorY += drawH + 8;
           }
-          cursorY += drawH + 8;
         }
-      }
 
-      ctx.restore();
+        ctx.restore();
+      }
     } else if (shape.type === 'pin') {
       const cx = shape.x ?? 0;
       const cy = shape.y ?? 0;

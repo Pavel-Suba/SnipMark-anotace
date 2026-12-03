@@ -1319,7 +1319,8 @@
     var ta = wrap.querySelector('textarea');
     if (ta) {
       ta.style.fontSize = (shape.fontSize || 15) + 'px';
-      ta.style.height = Math.max(20, h - 18) + 'px';
+      ta.style.height = 'auto';
+      ta.style.height = Math.max(20, Math.max(h - 18, ta.scrollHeight)) + 'px';
     }
   }
 
@@ -1357,7 +1358,7 @@
     var wrap = document.createElement('div');
     wrap.setAttribute('data-snipmark-ignore', 'true');
     wrap.style.cssText =
-      'position:absolute;z-index:20;pointer-events:auto;overflow:hidden;background:rgba(255,255,255,0.97);border-radius:6px;box-shadow:0 8px 24px rgba(15,23,42,0.24);padding:7px 10px;box-sizing:border-box;border:' +
+      'position:absolute;z-index:20;pointer-events:auto;overflow-y:auto;overflow-x:hidden;background:#ffffff;border-radius:6px;box-shadow:0 8px 24px rgba(15,23,42,0.24);padding:7px 10px;box-sizing:border-box;border:' +
       Math.max(2, shape.strokeWidth || 2.5) +
       'px solid ' +
       shape.color +
@@ -2119,21 +2120,6 @@
   function openLiveSavePopover() {
     if (!liveState || !liveState.savePopoverEl) return;
     closeLiveTextEditor(true);
-    if (!liveState.saveDraftNote) {
-      var collectedNotes = [];
-      for (var i = 0; i < liveState.shapes.length; i++) {
-        var sh = liveState.shapes[i];
-        if (sh.type === 'textbox') {
-          var t = getTextBoxText(sh).trim();
-          if (t) collectedNotes.push(t);
-        } else if (sh.type === 'pin' && sh.noteText && sh.noteText.trim()) {
-          collectedNotes.push((sh.pinNumber || 1) + '. ' + sh.noteText.trim());
-        }
-      }
-      if (collectedNotes.length > 0 && liveState.saveNoteInput && !liveState.saveNoteInput.value.trim()) {
-        liveState.saveNoteInput.value = collectedNotes.join('\n');
-      }
-    }
     liveState.savePopoverOpen = true;
     if (liveState.savePopoverErrorEl) {
       liveState.savePopoverErrorEl.style.display = 'none';
