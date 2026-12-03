@@ -15,17 +15,33 @@
   var parsedDelay = rawDelayAttr ? parseInt(rawDelayAttr, 10) : 0;
   var initialDelay = !isNaN(parsedDelay) && parsedDelay >= 0 ? parsedDelay : 0;
 
+  var rawLaunchAttr = scriptEl ? scriptEl.getAttribute('data-launch') : null;
+  var legacyLiveAttr = scriptEl ? scriptEl.getAttribute('data-live') : null;
+  var resolvedLaunchMode =
+    rawLaunchAttr === 'live' || rawLaunchAttr === 'editor' || rawLaunchAttr === 'both'
+      ? rawLaunchAttr
+      : legacyLiveAttr === 'false'
+      ? 'editor'
+      : 'live';
+
   var config = {
     position: (scriptEl && scriptEl.getAttribute('data-position')) || 'bottom-right',
+    launchMode: resolvedLaunchMode,
+    autoOpen: (scriptEl && scriptEl.getAttribute('data-auto-open')) || '',
+    bookmarklet: scriptEl ? scriptEl.getAttribute('data-bookmarklet') === 'true' : false,
     label: (scriptEl && scriptEl.getAttribute('data-label')) || 'Výstřižek',
     liveLabel: (scriptEl && scriptEl.getAttribute('data-live-label')) || 'Živá vrstva',
-    liveButton: scriptEl ? scriptEl.getAttribute('data-live') !== 'false' : true,
+    liveButton: resolvedLaunchMode === 'live' || resolvedLaunchMode === 'both',
     size: (scriptEl && scriptEl.getAttribute('data-size')) || 'large',
     shortcut: (scriptEl && scriptEl.getAttribute('data-shortcut')) || 'Alt+S',
     accent: (scriptEl && scriptEl.getAttribute('data-accent')) || '#2563EB',
     captureMode: (scriptEl && scriptEl.getAttribute('data-capture')) || 'screen',
     delay: initialDelay,
   };
+
+  if (config.bookmarklet && !scriptEl.getAttribute('data-position')) {
+    config.position = 'custom';
+  }
 
   var currentDelay = config.delay;
   var overlayIframe = null;
@@ -78,11 +94,20 @@
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>',
     pen:
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
+    textbox:
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M12 6v13"/><path d="M8.5 19h7"/></svg>',
     pin:
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>',
     eraser:
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>',
   };
+
+  var GRIP_SVG =
+    '<svg width="14" height="16" viewBox="0 0 14 16" fill="currentColor" aria-hidden="true">' +
+    '<circle cx="4" cy="3" r="1.3"></circle><circle cx="10" cy="3" r="1.3"></circle>' +
+    '<circle cx="4" cy="8" r="1.3"></circle><circle cx="10" cy="8" r="1.3"></circle>' +
+    '<circle cx="4" cy="13" r="1.3"></circle><circle cx="10" cy="13" r="1.3"></circle>' +
+    '</svg>';
 
   var LIVE_TOOLS = [
     { id: 'select', label: 'Výběr / přesun' },
@@ -92,6 +117,7 @@
     { id: 'rect', label: 'Obdélník' },
     { id: 'highlighter', label: 'Zvýrazňovač' },
     { id: 'pen', label: 'Pero' },
+    { id: 'textbox', label: 'Text (T)' },
     { id: 'pin', label: 'Číslovaný bod' },
     { id: 'eraser', label: 'Guma' },
   ];
@@ -552,6 +578,99 @@
     return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
   }
 
+  function getPinRadius(s) {
+    return Math.max(11, (s.radius || 24) * (s.scale || 1));
+  }
+
+  function getTextBoxText(s) {
+    if (s.blocks && s.blocks.length) {
+      var parts = [];
+      for (var i = 0; i < s.blocks.length; i++) {
+        if (s.blocks[i].kind === 'text' && s.blocks[i].text) {
+          parts.push(s.blocks[i].text);
+        }
+      }
+      if (parts.length) return parts.join('\n');
+    }
+    return s.text || '';
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    var rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function drawPointerRay(ctx, startX, startY, endX, endY, color, scaleFactor) {
+    var sc = scaleFactor || 1;
+    var angle = Math.atan2(endY - startY, endX - startX);
+    var headLen = 13 * sc;
+    var shaftEndX = endX - Math.cos(angle) * (headLen * 0.6);
+    var shaftEndY = endY - Math.sin(angle) * (headLen * 0.6);
+
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(shaftEndX, shaftEndY);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 6 * sc;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(shaftEndX, shaftEndY);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3 * sc;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(endX, endY);
+    ctx.lineTo(
+      endX - headLen * Math.cos(angle - Math.PI / 6.5),
+      endY - headLen * Math.sin(angle - Math.PI / 6.5)
+    );
+    ctx.lineTo(
+      endX - headLen * Math.cos(angle + Math.PI / 6.5),
+      endY - headLen * Math.sin(angle + Math.PI / 6.5)
+    );
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5 * sc;
+    ctx.stroke();
+  }
+
+  function drawWrappedText(ctx, text, x, y, maxWidth, lineHeight, maxHeight, tolerance) {
+    var tol = typeof tolerance === 'number' ? tolerance : 4;
+    var paragraphs = String(text || '').split('\n');
+    var cursorY = y;
+    for (var p = 0; p < paragraphs.length; p++) {
+      var words = paragraphs[p].split(' ');
+      var line = '';
+      for (var i = 0; i < words.length; i++) {
+        var testLine = line ? line + ' ' + words[i] : words[i];
+        if (ctx.measureText(testLine).width > maxWidth && line) {
+          if (cursorY > y && cursorY + lineHeight > y + maxHeight + tol) return cursorY;
+          ctx.fillText(line, x, cursorY);
+          line = words[i];
+          cursorY += lineHeight;
+        } else {
+          line = testLine;
+        }
+      }
+      if (cursorY > y && cursorY + lineHeight > y + maxHeight + tol) return cursorY;
+      ctx.fillText(line, x, cursorY);
+      cursorY += lineHeight;
+    }
+    return cursorY;
+  }
+
   function getShapeBox(s) {
     var scale = s.scale || 1;
     if (s.type === 'arrow') {
@@ -569,12 +688,12 @@
       };
     }
     if (s.type === 'pin') {
-      var r = (s.radius || 42) * scale;
+      var r = getPinRadius(s);
       return {
-        x: (s.x || 0) - r / 2,
-        y: (s.y || 0) - r / 2,
-        width: r,
-        height: r,
+        x: (s.x || 0) - r,
+        y: (s.y || 0) - r,
+        width: r * 2,
+        height: r * 2,
       };
     }
     if (s.type === 'pen' || s.type === 'highlighter') {
@@ -590,7 +709,7 @@
         if (pts[i].y < ty) ty = pts[i].y;
         if (pts[i].y > by) by = pts[i].y;
       }
-      return { x: lx, y: ty, width: Math.max(8, rx - lx), height: Math.max(8, by - ty) };
+      return { x: lx, y: ty, width: Math.max(12, rx - lx), height: Math.max(12, by - ty) };
     }
     var rawX = s.x || 0;
     var rawY = s.y || 0;
@@ -599,8 +718,8 @@
     return {
       x: rawW >= 0 ? rawX : rawX + rawW,
       y: rawH >= 0 ? rawY : rawY + rawH,
-      width: Math.abs(rawW),
-      height: Math.abs(rawH),
+      width: Math.max(12, Math.abs(rawW)),
+      height: Math.max(12, Math.abs(rawH)),
     };
   }
 
@@ -618,8 +737,11 @@
         );
         if (d <= Math.max(12, (s.strokeWidth || 4) * 2)) return s;
       } else if (s.type === 'pin') {
-        var r = ((s.radius || 42) * (s.scale || 1)) / 2 + 8;
+        var r = getPinRadius(s) + 6;
         if (Math.hypot(x - (s.x || 0), y - (s.y || 0)) <= r) return s;
+        if (typeof s.arrowEndX === 'number' && typeof s.arrowEndY === 'number') {
+          if (distPointToSegment(x, y, s.x || 0, s.y || 0, s.arrowEndX, s.arrowEndY) <= 10) return s;
+        }
       } else if (s.type === 'pen' || s.type === 'highlighter') {
         var pts = s.points || [];
         var tol = s.type === 'highlighter' ? 14 : 10;
@@ -648,13 +770,26 @@
           if (x >= box.x - 6 && x <= box.x + box.width + 6 && y >= box.y - 6 && y <= box.y + box.height + 6) {
             return s;
           }
+          if (s.type === 'textbox' && typeof s.arrowEndX === 'number' && typeof s.arrowEndY === 'number') {
+            var cx = box.x + box.width / 2;
+            var cy = box.y + box.height / 2;
+            if (distPointToSegment(x, y, cx, cy, s.arrowEndX, s.arrowEndY) <= 10) return s;
+          }
         }
       }
     }
     return null;
   }
 
-  function drawLiveShapesOnContext(ctx, shapes, selectedId, isLiveOverlay, cleanSourceCanvas, scaleForBlur) {
+  function drawLiveShapesOnContext(
+    ctx,
+    shapes,
+    selectedId,
+    isLiveOverlay,
+    cleanSourceCanvas,
+    scaleForBlur,
+    editingTextId
+  ) {
     var blurScale = scaleForBlur || 1;
     for (var i = 0; i < shapes.length; i++) {
       var shape = shapes[i];
@@ -697,13 +832,43 @@
             ctx.strokeRect(bBox.x, bBox.y, bBox.width, bBox.height);
             ctx.setLineDash([]);
           } else if (cleanSourceCanvas) {
-            ctx.beginPath();
-            ctx.rect(bBox.x, bBox.y, bBox.width, bBox.height);
-            ctx.clip();
-            var radiusPx = Math.max(4, Math.round((shape.blurRadius || 10) * blurScale));
-            ctx.filter = 'blur(' + radiusPx + 'px)';
-            ctx.drawImage(cleanSourceCanvas, 0, 0);
-            ctx.filter = 'none';
+            var blurMode = shape.blurMode || 'gaussian';
+            var radiusVal = shape.blurRadius || 10;
+            if (blurMode === 'pixelate') {
+              var blockSize = Math.max(4, Math.round(radiusVal * 0.9 * blurScale));
+              var tinyW = Math.max(1, Math.round(bBox.width / blockSize));
+              var tinyH = Math.max(1, Math.round(bBox.height / blockSize));
+              var tiny = document.createElement('canvas');
+              tiny.width = tinyW;
+              tiny.height = tinyH;
+              var tCtx = tiny.getContext('2d');
+              if (tCtx) {
+                tCtx.imageSmoothingEnabled = false;
+                tCtx.drawImage(
+                  cleanSourceCanvas,
+                  bBox.x,
+                  bBox.y,
+                  bBox.width,
+                  bBox.height,
+                  0,
+                  0,
+                  tinyW,
+                  tinyH
+                );
+                ctx.imageSmoothingEnabled = false;
+                ctx.drawImage(tiny, 0, 0, tinyW, tinyH, bBox.x, bBox.y, bBox.width, bBox.height);
+              }
+              tiny.width = 0;
+              tiny.height = 0;
+            } else {
+              ctx.beginPath();
+              ctx.rect(bBox.x, bBox.y, bBox.width, bBox.height);
+              ctx.clip();
+              var radiusPx = Math.max(6, Math.round(radiusVal * blurScale));
+              ctx.filter = 'blur(' + radiusPx + 'px)';
+              ctx.drawImage(cleanSourceCanvas, 0, 0);
+              ctx.filter = 'none';
+            }
           }
         }
       } else if (shape.type === 'arrow') {
@@ -760,10 +925,107 @@
           ctx.lineWidth = rsw;
           ctx.strokeRect(rBox.x, rBox.y, rBox.width, rBox.height);
         }
+      } else if (shape.type === 'textbox') {
+        var tBox = getShapeBox(shape);
+        var rw = Math.max(40, tBox.width);
+        var rh = Math.max(28, tBox.height);
+
+        if (typeof shape.arrowEndX === 'number' && typeof shape.arrowEndY === 'number') {
+          var cx = tBox.x + rw / 2;
+          var cy = tBox.y + rh / 2;
+          var ax = shape.arrowEndX;
+          var ay = shape.arrowEndY;
+          var adx = ax - cx;
+          var ady = ay - cy;
+          var aDist = Math.hypot(adx, ady);
+          if (aDist > 0) {
+            var tx = Math.abs(adx) > 1e-6 ? rw / 2 / Math.abs(adx) : Infinity;
+            var ty = Math.abs(ady) > 1e-6 ? rh / 2 / Math.abs(ady) : Infinity;
+            var tEdge = Math.min(tx, ty);
+            if (tEdge < 1 && (1 - tEdge) * aDist > 6) {
+              drawPointerRay(
+                ctx,
+                cx + adx * tEdge,
+                cy + ady * tEdge,
+                ax,
+                ay,
+                shape.color,
+                blurScale
+              );
+            }
+          }
+        }
+
+        if (!(isLiveOverlay && editingTextId === shape.id)) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+          roundRectPath(ctx, tBox.x, tBox.y, rw, rh, 6 * blurScale);
+          ctx.fill();
+          ctx.strokeStyle = shape.color;
+          ctx.lineWidth = Math.max(2 * blurScale, (shape.strokeWidth || 2.5 * blurScale) * scale);
+          ctx.stroke();
+
+          var txt = getTextBoxText(shape);
+          var padX = 10 * blurScale;
+          var padY = 8 * blurScale;
+          var fontSize = Math.max(
+            11 * blurScale,
+            (typeof shape.fontSize === 'number' ? shape.fontSize : 15 * blurScale) * scale
+          );
+          var clipInset = 2 * blurScale;
+          ctx.save();
+          roundRectPath(
+            ctx,
+            tBox.x + clipInset,
+            tBox.y + clipInset,
+            Math.max(4 * blurScale, rw - clipInset * 2),
+            Math.max(4 * blurScale, rh - clipInset * 2),
+            4 * blurScale
+          );
+          ctx.clip();
+          if (txt.trim().length > 0) {
+            ctx.font = '600 ' + fontSize + 'px system-ui, -apple-system, sans-serif';
+            ctx.fillStyle = '#0f172a';
+            ctx.textBaseline = 'top';
+            drawWrappedText(
+              ctx,
+              txt,
+              tBox.x + padX,
+              tBox.y + padY,
+              Math.max(16 * blurScale, rw - padX * 2),
+              fontSize * 1.35,
+              Math.max(12 * blurScale, rh - padY * 2),
+              4 * blurScale
+            );
+          } else if (isLiveOverlay) {
+            ctx.font = '500 ' + Math.max(11, Math.round(12 * blurScale)) + 'px system-ui, -apple-system, sans-serif';
+            ctx.fillStyle = '#94a3b8';
+            ctx.textBaseline = 'top';
+            ctx.fillText('Dvojklikem upravíte text…', tBox.x + padX, tBox.y + padY);
+          }
+          ctx.restore();
+        }
       } else if (shape.type === 'pin') {
         var px = shape.x || 0;
         var py = shape.y || 0;
-        var pr = Math.max(13, ((shape.radius || 42) * scale) * 0.38);
+        var pr = getPinRadius(shape);
+
+        if (
+          typeof shape.arrowEndX === 'number' &&
+          typeof shape.arrowEndY === 'number' &&
+          Math.hypot(shape.arrowEndX - px, shape.arrowEndY - py) > pr + 6
+        ) {
+          var pAngle = Math.atan2(shape.arrowEndY - py, shape.arrowEndX - px);
+          drawPointerRay(
+            ctx,
+            px + Math.cos(pAngle) * pr,
+            py + Math.sin(pAngle) * pr,
+            shape.arrowEndX,
+            shape.arrowEndY,
+            shape.color,
+            blurScale
+          );
+        }
+
         ctx.shadowColor = 'rgba(15, 23, 42, 0.25)';
         ctx.shadowBlur = 8;
         ctx.shadowOffsetY = 2;
@@ -773,11 +1035,11 @@
         ctx.fill();
         ctx.shadowBlur = 0;
         ctx.shadowOffsetY = 0;
-        ctx.lineWidth = Math.max(2, pr * 0.16);
+        ctx.lineWidth = Math.max(2, pr * 0.14);
         ctx.strokeStyle = '#ffffff';
         ctx.stroke();
         ctx.fillStyle = '#ffffff';
-        ctx.font = '700 ' + Math.round(pr * 0.95) + 'px system-ui, -apple-system, sans-serif';
+        ctx.font = '700 ' + Math.round(pr * 0.92) + 'px system-ui, -apple-system, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(String(shape.pinNumber || 1), px, py + 0.5);
@@ -788,7 +1050,7 @@
         ctx.strokeStyle = '#2563eb';
         ctx.lineWidth = 1.5;
         ctx.setLineDash([4, 3]);
-        ctx.strokeRect(sb.x - 4, sb.y - 4, sb.width + 8, sb.height + 8);
+        ctx.strokeRect(sb.x - 3, sb.y - 3, sb.width + 6, sb.height + 6);
         ctx.setLineDash([]);
       }
 
@@ -826,7 +1088,15 @@
     ctx.clearRect(0, 0, w, h);
 
     var allShapes = liveState.draftShape ? liveState.shapes.concat([liveState.draftShape]) : liveState.shapes;
-    drawLiveShapesOnContext(ctx, allShapes, liveState.selectedId, true, null, 1);
+    drawLiveShapesOnContext(
+      ctx,
+      allShapes,
+      liveState.selectedId,
+      true,
+      null,
+      1,
+      liveState.editingTextId
+    );
 
     // Ztmavení okolo výřezu + rozměr
     var crop = liveState.draftCrop || liveState.cropRect;
@@ -896,12 +1166,162 @@
       var br = sh.blurRadius || 10;
       div.style.backdropFilter = 'blur(' + br + 'px)';
       div.style.webkitBackdropFilter = 'blur(' + br + 'px)';
-      div.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
+      div.style.backgroundColor =
+        sh.blurMode === 'pixelate' ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.08)';
       blurLayer.appendChild(div);
     }
 
+    syncLiveTextEditorOverlay();
     syncLiveArrowHandlesAndMiniBar();
     syncLiveToolbarState();
+  }
+
+  function syncLiveTextEditorOverlay() {
+    if (!liveState || !liveState.textEditorEl || !liveState.editingTextId) return;
+    var shape = null;
+    for (var i = 0; i < liveState.shapes.length; i++) {
+      if (liveState.shapes[i].id === liveState.editingTextId && liveState.shapes[i].type === 'textbox') {
+        shape = liveState.shapes[i];
+        break;
+      }
+    }
+    if (!shape) {
+      closeLiveTextEditor(false);
+      return;
+    }
+    var box = getShapeBox(shape);
+    var w = Math.max(100, box.width);
+    var h = Math.max(40, box.height);
+    var wrap = liveState.textEditorEl;
+    wrap.style.left = box.x + 'px';
+    wrap.style.top = box.y + 'px';
+    wrap.style.width = w + 'px';
+    wrap.style.height = h + 'px';
+    wrap.style.minHeight = h + 'px';
+    wrap.style.borderColor = shape.color;
+    wrap.style.borderWidth = Math.max(2, shape.strokeWidth || 2.5) + 'px';
+    var ta = wrap.querySelector('textarea');
+    if (ta) {
+      ta.style.fontSize = (shape.fontSize || 15) + 'px';
+      ta.style.height = Math.max(20, h - 18) + 'px';
+    }
+  }
+
+  function closeLiveTextEditor(commit) {
+    if (!liveState || !liveState.textEditorEl) return;
+    if (liveState.textEditorEl.parentNode) {
+      liveState.textEditorEl.parentNode.removeChild(liveState.textEditorEl);
+    }
+    liveState.textEditorEl = null;
+    liveState.editingTextId = null;
+    if (commit) {
+      renderLiveOverlayScene();
+    }
+  }
+
+  function openLiveTextEditor(shapeId) {
+    if (!liveState) return;
+    closeLiveTextEditor(false);
+    var shape = null;
+    for (var i = 0; i < liveState.shapes.length; i++) {
+      if (liveState.shapes[i].id === shapeId && liveState.shapes[i].type === 'textbox') {
+        shape = liveState.shapes[i];
+        break;
+      }
+    }
+    if (!shape) return;
+
+    liveState.editingTextId = shape.id;
+    liveState.selectedId = shape.id;
+    renderLiveOverlayScene();
+
+    var box = getShapeBox(shape);
+    var initW = Math.max(100, box.width);
+    var initH = Math.max(40, box.height);
+    var wrap = document.createElement('div');
+    wrap.setAttribute('data-snipmark-ignore', 'true');
+    wrap.style.cssText =
+      'position:absolute;z-index:20;pointer-events:auto;overflow:hidden;background:rgba(255,255,255,0.97);border-radius:6px;box-shadow:0 8px 24px rgba(15,23,42,0.24);padding:7px 10px;box-sizing:border-box;border:' +
+      Math.max(2, shape.strokeWidth || 2.5) +
+      'px solid ' +
+      shape.color +
+      ';left:' +
+      box.x +
+      'px;top:' +
+      box.y +
+      'px;width:' +
+      initW +
+      'px;height:' +
+      initH +
+      'px;min-height:' +
+      initH +
+      'px;';
+    wrap.addEventListener('pointerdown', function (e) {
+      e.stopPropagation();
+    });
+
+    var ta = document.createElement('textarea');
+    ta.rows = 1;
+    ta.placeholder = 'Napište text (Esc / klik mimo uloží)…';
+    ta.value = getTextBoxText(shape);
+    ta.style.cssText =
+      'display:block;width:100%;padding:0;margin:0;border:none;outline:none;resize:none;overflow:hidden;background:transparent;color:#0f172a;font-family:system-ui,-apple-system,sans-serif;font-weight:600;line-height:1.35;font-size:' +
+      (shape.fontSize || 15) +
+      'px;';
+
+    var syncSizeAndValue = function () {
+      var val = ta.value;
+      shape.text = val;
+      if (shape.blocks && shape.blocks.length) {
+        var updated = false;
+        for (var b = 0; b < shape.blocks.length; b++) {
+          if (shape.blocks[b].kind === 'text') {
+            shape.blocks[b].text = val;
+            updated = true;
+            break;
+          }
+        }
+        if (!updated) {
+          shape.blocks.unshift({ id: 'tb-' + Date.now(), kind: 'text', text: val });
+        }
+      } else {
+        shape.blocks = [{ id: 'tb-' + Date.now(), kind: 'text', text: val }];
+      }
+
+      ta.style.height = 'auto';
+      var nextTaH = Math.max(Math.round((shape.fontSize || 15) * 1.45), ta.scrollHeight);
+      var prevH = shape.height || 40;
+      var totalH = Math.max(prevH, nextTaH + 18);
+      if (totalH !== prevH) {
+        shape.height = totalH;
+        renderLiveOverlayScene();
+      } else {
+        ta.style.height = Math.max(20, prevH - 18) + 'px';
+        wrap.style.height = Math.max(40, prevH) + 'px';
+        wrap.style.minHeight = Math.max(40, prevH) + 'px';
+      }
+    };
+
+    ta.addEventListener('input', syncSizeAndValue);
+    ta.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        closeLiveTextEditor(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeLiveTextEditor(true);
+      }
+    });
+
+    wrap.appendChild(ta);
+    liveState.textEditorLayer.appendChild(wrap);
+    liveState.textEditorEl = wrap;
+    syncSizeAndValue();
+    setTimeout(function () {
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    }, 0);
   }
 
   function syncLiveArrowHandlesAndMiniBar() {
@@ -925,6 +1345,7 @@
 
       var h1 = document.createElement('div');
       h1.setAttribute('data-snipmark-ignore', 'true');
+      h1.title = 'Tažením posunete začátek šipky';
       h1.style.cssText =
         'position:absolute;width:16px;height:16px;border-radius:9999px;background:#fff;border:2px solid #0f172a;box-shadow:0 2px 6px rgba(0,0,0,0.28);cursor:grab;pointer-events:auto;left:' +
         (x1 - 8) +
@@ -933,6 +1354,7 @@
         'px;';
       h1.addEventListener('pointerdown', function (e) {
         e.stopPropagation();
+        liveState.history.push(cloneShapes(liveState.shapes));
         liveState.mode = 'moving_arrow_start';
         liveState.canvas.setPointerCapture(e.pointerId);
       });
@@ -940,6 +1362,7 @@
 
       var h2 = document.createElement('div');
       h2.setAttribute('data-snipmark-ignore', 'true');
+      h2.title = 'Tažením namíříte hrot šipky';
       h2.style.cssText =
         'position:absolute;width:18px;height:18px;border-radius:9999px;background:#fbbf24;border:2px solid #0f172a;box-shadow:0 2px 6px rgba(0,0,0,0.28);cursor:grab;pointer-events:auto;left:' +
         (x2 - 9) +
@@ -948,6 +1371,7 @@
         'px;';
       h2.addEventListener('pointerdown', function (e) {
         e.stopPropagation();
+        liveState.history.push(cloneShapes(liveState.shapes));
         liveState.mode = 'moving_arrow_end';
         liveState.canvas.setPointerCapture(e.pointerId);
       });
@@ -955,71 +1379,227 @@
     }
 
     var box = getShapeBox(selected);
+
+    // Rohový resize úchyt pro změnu velikosti (blur, rect, textbox, pin)
+    if (
+      selected.type === 'blur' ||
+      selected.type === 'rect' ||
+      selected.type === 'textbox' ||
+      selected.type === 'pin'
+    ) {
+      var resizeHandle = document.createElement('div');
+      resizeHandle.setAttribute('data-snipmark-ignore', 'true');
+      resizeHandle.title = 'Tažením zvětšíte nebo zmenšíte';
+      resizeHandle.style.cssText =
+        'position:absolute;width:14px;height:14px;border-radius:3px;background:#ffffff;border:2px solid #2563eb;box-shadow:0 2px 6px rgba(0,0,0,0.24);cursor:nwse-resize;pointer-events:auto;left:' +
+        (box.x + box.width - 7) +
+        'px;top:' +
+        (box.y + box.height - 7) +
+        'px;';
+      resizeHandle.addEventListener('pointerdown', function (e) {
+        e.stopPropagation();
+        liveState.history.push(cloneShapes(liveState.shapes));
+        liveState.origShape = cloneShapes([selected])[0];
+        var cRect = liveState.canvas.getBoundingClientRect();
+        liveState.dragStart = {
+          x: Math.max(0, Math.min(cRect.width, e.clientX - cRect.left)),
+          y: Math.max(0, Math.min(cRect.height, e.clientY - cRect.top)),
+        };
+        liveState.mode = 'resizing_se';
+        liveState.canvas.setPointerCapture(e.pointerId);
+      });
+      layer.appendChild(resizeHandle);
+    }
+
+    // Zlatý úchyt pro vytažení směrového paprsku se šipkou z kolíčku nebo textového pole
+    if (selected.type === 'pin' || selected.type === 'textbox') {
+      var defX =
+        selected.type === 'pin'
+          ? (selected.x || 0) + getPinRadius(selected) + 14
+          : box.x + box.width + 14;
+      var defY = selected.type === 'pin' ? selected.y || 0 : box.y + box.height / 2;
+      var rayX = typeof selected.arrowEndX === 'number' ? selected.arrowEndX : defX;
+      var rayY = typeof selected.arrowEndY === 'number' ? selected.arrowEndY : defY;
+
+      var rayHandle = document.createElement('div');
+      rayHandle.setAttribute('data-snipmark-ignore', 'true');
+      rayHandle.title =
+        selected.type === 'pin'
+          ? 'Tažením vypustíte paprsek se šipkou z bodu'
+          : 'Tažením vypustíte paprsek se šipkou z textového pole';
+      rayHandle.style.cssText =
+        'position:absolute;width:15px;height:15px;border-radius:9999px;background:#fbbf24;border:2px solid #0f172a;box-shadow:0 2px 6px rgba(0,0,0,0.28);cursor:grab;pointer-events:auto;left:' +
+        (rayX - 7.5) +
+        'px;top:' +
+        (rayY - 7.5) +
+        'px;';
+      rayHandle.addEventListener('pointerdown', function (e) {
+        e.stopPropagation();
+        liveState.history.push(cloneShapes(liveState.shapes));
+        liveState.mode = 'pulling_pin_arrow';
+        liveState.canvas.setPointerCapture(e.pointerId);
+      });
+      layer.appendChild(rayHandle);
+    }
+
     var bar = document.createElement('div');
     bar.setAttribute('data-snipmark-ignore', 'true');
+    var barTop = box.y >= 54 ? box.y - 40 : Math.min(window.innerHeight - 48, box.y + box.height + 10);
     bar.style.cssText =
       'position:absolute;transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-radius:8px;box-shadow:0 6px 18px rgba(15,23,42,0.35);border:1px solid #334155;display:flex;align-items:center;gap:6px;white-space:nowrap;pointer-events:auto;font-family:system-ui,-apple-system,sans-serif;font-size:11px;left:' +
-      Math.max(90, Math.min(window.innerWidth - 90, box.x + box.width / 2)) +
+      Math.max(110, Math.min(window.innerWidth - 110, box.x + box.width / 2)) +
       'px;top:' +
-      Math.max(66, box.y - 40) +
+      Math.max(8, barTop) +
       'px;';
     bar.addEventListener('pointerdown', function (e) {
       e.stopPropagation();
     });
 
-    if (selected.type === 'blur') {
-      var blurBtn = document.createElement('button');
-      blurBtn.type = 'button';
-      blurBtn.textContent = 'Blur ' + (selected.blurRadius || 10) + 'px';
-      blurBtn.style.cssText =
-        'padding:2px 7px;border-radius:5px;border:none;background:#1e293b;color:#fff;font-family:ui-monospace,monospace;font-size:11px;cursor:pointer;';
-      blurBtn.addEventListener('click', function () {
-        var cur = selected.blurRadius || 10;
-        var next = cur <= 6 ? 10 : cur <= 10 ? 16 : 6;
-        selected.blurRadius = next;
-        renderLiveOverlayScene();
-      });
-      bar.appendChild(blurBtn);
-    } else if (selected.type === 'arrow') {
-      var minusBtn = document.createElement('button');
-      minusBtn.type = 'button';
-      minusBtn.textContent = '−';
-      minusBtn.style.cssText =
-        'width:20px;height:20px;border-radius:5px;border:none;background:#1e293b;color:#fff;cursor:pointer;font-weight:700;';
-      minusBtn.addEventListener('click', function () {
-        selected.strokeWidth = Math.max(2, (selected.strokeWidth || 4) - 1);
-        renderLiveOverlayScene();
-      });
-      var swSpan = document.createElement('span');
-      swSpan.textContent = (selected.strokeWidth || 4) + 'px';
-      swSpan.style.fontFamily = 'ui-monospace,monospace';
-      var plusBtn = document.createElement('button');
-      plusBtn.type = 'button';
-      plusBtn.textContent = '+';
-      plusBtn.style.cssText =
-        'width:20px;height:20px;border-radius:5px;border:none;background:#1e293b;color:#fff;cursor:pointer;font-weight:700;';
-      plusBtn.addEventListener('click', function () {
-        selected.strokeWidth = Math.min(12, (selected.strokeWidth || 4) + 1);
-        renderLiveOverlayScene();
-      });
-      bar.appendChild(minusBtn);
-      bar.appendChild(swSpan);
-      bar.appendChild(plusBtn);
+    function mkMiniBtn(text, title, onClick, styleExtra) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = text;
+      if (title) b.title = title;
+      b.style.cssText =
+        'padding:2px 7px;border-radius:5px;border:none;background:#1e293b;color:#fff;font-size:11px;font-weight:600;cursor:pointer;' +
+        (styleExtra || '');
+      b.addEventListener('click', onClick);
+      return b;
     }
 
-    var delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.textContent = 'Smazat';
-    delBtn.style.cssText =
-      'padding:2px 7px;border-radius:5px;border:none;background:rgba(225,29,72,0.25);color:#fda4af;font-size:11px;font-weight:600;cursor:pointer;';
-    delBtn.addEventListener('click', function () {
-      liveState.shapes = liveState.shapes.filter(function (s) {
-        return s.id !== selected.id;
-      });
-      liveState.selectedId = null;
-      renderLiveOverlayScene();
-    });
-    bar.appendChild(delBtn);
+    if (selected.type === 'blur') {
+      bar.appendChild(
+        mkMiniBtn(
+          (selected.blurMode || 'gaussian') === 'gaussian' ? 'Rozmazání' : 'Mozaika',
+          'Přepnout rozmazání / mozaika',
+          function () {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            selected.blurMode = (selected.blurMode || 'gaussian') === 'gaussian' ? 'pixelate' : 'gaussian';
+            renderLiveOverlayScene();
+          }
+        )
+      );
+      bar.appendChild(
+        mkMiniBtn(
+          (selected.blurRadius || 10) + 'px',
+          'Přepnout sílu rozmazání',
+          function () {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            var steps = [6, 10, 16, 24];
+            var cur = selected.blurRadius || 10;
+            var idx = steps.indexOf(cur);
+            selected.blurRadius = steps[(idx + 1) % steps.length];
+            renderLiveOverlayScene();
+          },
+          'font-family:ui-monospace,monospace;'
+        )
+      );
+    } else if (selected.type === 'arrow' || selected.type === 'rect' || selected.type === 'pen' || selected.type === 'highlighter') {
+      var defaultW = selected.type === 'highlighter' ? 18 : selected.type === 'rect' ? 3 : 4;
+      var minW = selected.type === 'highlighter' ? 8 : 2;
+      var maxW = selected.type === 'highlighter' ? 36 : 16;
+      var stepW = selected.type === 'highlighter' ? 3 : 1;
+      bar.appendChild(
+        mkMiniBtn('−', 'Zmenšit tloušťku', function () {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          selected.strokeWidth = Math.max(minW, (selected.strokeWidth || defaultW) - stepW);
+          renderLiveOverlayScene();
+        }, 'width:20px;padding:2px 0;')
+      );
+      var swSpan = document.createElement('span');
+      swSpan.textContent = (selected.strokeWidth || defaultW) + 'px';
+      swSpan.style.fontFamily = 'ui-monospace,monospace';
+      bar.appendChild(swSpan);
+      bar.appendChild(
+        mkMiniBtn('+', 'Zvětšit tloušťku', function () {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          selected.strokeWidth = Math.min(maxW, (selected.strokeWidth || defaultW) + stepW);
+          renderLiveOverlayScene();
+        }, 'width:20px;padding:2px 0;')
+      );
+    } else if (selected.type === 'pin') {
+      bar.appendChild(
+        mkMiniBtn('−', 'Zmenšit bod', function () {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          selected.radius = Math.max(11, (selected.radius || 24) - 2);
+          renderLiveOverlayScene();
+        }, 'width:20px;padding:2px 0;')
+      );
+      var pinSpan = document.createElement('span');
+      pinSpan.textContent = Math.round((selected.radius || 24) * 2) + 'px';
+      pinSpan.style.fontFamily = 'ui-monospace,monospace';
+      bar.appendChild(pinSpan);
+      bar.appendChild(
+        mkMiniBtn('+', 'Zvětšit bod', function () {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          selected.radius = Math.min(80, (selected.radius || 24) + 2);
+          renderLiveOverlayScene();
+        }, 'width:20px;padding:2px 0;')
+      );
+      if (typeof selected.arrowEndX === 'number') {
+        bar.appendChild(
+          mkMiniBtn('Zrušit šipku', 'Odebrat paprsek se šipkou', function () {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            delete selected.arrowEndX;
+            delete selected.arrowEndY;
+            renderLiveOverlayScene();
+          })
+        );
+      }
+    } else if (selected.type === 'textbox') {
+      bar.appendChild(
+        mkMiniBtn('Upravit text', 'Upravit obsah textového pole', function () {
+          openLiveTextEditor(selected.id);
+        })
+      );
+      bar.appendChild(
+        mkMiniBtn('−', 'Zmenšit písmo', function () {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          selected.fontSize = Math.max(10, (selected.fontSize || 15) - 2);
+          renderLiveOverlayScene();
+        }, 'width:20px;padding:2px 0;')
+      );
+      var fsSpan = document.createElement('span');
+      fsSpan.textContent = (selected.fontSize || 15) + 'px';
+      fsSpan.style.fontFamily = 'ui-monospace,monospace';
+      bar.appendChild(fsSpan);
+      bar.appendChild(
+        mkMiniBtn('+', 'Zvětšit písmo', function () {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          selected.fontSize = Math.min(72, (selected.fontSize || 15) + 2);
+          renderLiveOverlayScene();
+        }, 'width:20px;padding:2px 0;')
+      );
+      if (typeof selected.arrowEndX === 'number') {
+        bar.appendChild(
+          mkMiniBtn('Zrušit šipku', 'Odebrat paprsek se šipkou', function () {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            delete selected.arrowEndX;
+            delete selected.arrowEndY;
+            renderLiveOverlayScene();
+          })
+        );
+      }
+    }
+
+    bar.appendChild(
+      mkMiniBtn(
+        'Smazat',
+        'Smazat vybraný prvek (Delete)',
+        function () {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          if (liveState.editingTextId === selected.id) {
+            closeLiveTextEditor(false);
+          }
+          liveState.shapes = liveState.shapes.filter(function (s) {
+            return s.id !== selected.id;
+          });
+          liveState.selectedId = null;
+          renderLiveOverlayScene();
+        },
+        'background:rgba(225,29,72,0.25);color:#fda4af;'
+      )
+    );
 
     layer.appendChild(bar);
   }
@@ -1034,11 +1614,23 @@
       btn.style.background = active ? '#2563eb' : 'transparent';
       btn.style.color = active ? '#ffffff' : '#cbd5e1';
     }
+    var selectedColor = null;
+    if (liveState.selectedId) {
+      for (var sc = 0; sc < liveState.shapes.length; sc++) {
+        if (liveState.shapes[sc].id === liveState.selectedId) {
+          if (liveState.shapes[sc].type !== 'blur' && liveState.shapes[sc].color) {
+            selectedColor = liveState.shapes[sc].color;
+          }
+          break;
+        }
+      }
+    }
+    var activeSwatch = selectedColor || liveState.activeColor;
     var colorBtns = liveState.toolbar.querySelectorAll('button[data-live-color]');
     for (var j = 0; j < colorBtns.length; j++) {
       var cb = colorBtns[j];
       var hex = cb.getAttribute('data-live-color');
-      var isSel = hex === liveState.activeColor;
+      var isSel = hex === activeSwatch;
       cb.style.outline = isSel ? '2px solid #3b82f6' : 'none';
       cb.style.outlineOffset = isSel ? '1px' : '0';
       cb.style.borderColor = isSel ? '#ffffff' : '#475569';
@@ -1093,7 +1685,7 @@
 
           var scaledShapes = snapshotShapes.map(function (s) {
             var copy = cloneShapes([s])[0];
-            copy.strokeWidth = Math.round((s.strokeWidth || 4) * scaleX);
+            copy.strokeWidth = (s.strokeWidth || 4) * scaleX;
             if (typeof s.x === 'number') copy.x = s.x * scaleX;
             if (typeof s.y === 'number') copy.y = s.y * scaleY;
             if (typeof s.width === 'number') copy.width = s.width * scaleX;
@@ -1101,6 +1693,9 @@
             if (typeof s.arrowEndX === 'number') copy.arrowEndX = s.arrowEndX * scaleX;
             if (typeof s.arrowEndY === 'number') copy.arrowEndY = s.arrowEndY * scaleY;
             if (typeof s.radius === 'number') copy.radius = s.radius * scaleX;
+            if (s.type === 'textbox' || typeof s.fontSize === 'number') {
+              copy.fontSize = (typeof s.fontSize === 'number' ? s.fontSize : 15) * scaleX;
+            }
             if (s.points) {
               copy.points = s.points.map(function (p) {
                 return { x: p.x * scaleX, y: p.y * scaleY };
@@ -1109,7 +1704,7 @@
             return copy;
           });
 
-          drawLiveShapesOnContext(fullCtx, scaledShapes, null, false, cleanCanvas, scaleX);
+          drawLiveShapesOnContext(fullCtx, scaledShapes, null, false, cleanCanvas, scaleX, null);
 
           var outCanvas = fullCanvas;
           if (snapshotCrop && snapshotCrop.width >= 6 && snapshotCrop.height >= 6) {
@@ -1121,12 +1716,12 @@
             outCanvas.width = sw;
             outCanvas.height = sh;
             var outCtx = outCanvas.getContext('2d');
-            if (mimeType === 'image/jpeg') {
+            if (mimeType === 'image/jpeg' || mimeType === 'dataurl/jpeg') {
               outCtx.fillStyle = '#ffffff';
               outCtx.fillRect(0, 0, sw, sh);
             }
             outCtx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
-          } else if (mimeType === 'image/jpeg') {
+          } else if (mimeType === 'image/jpeg' || mimeType === 'dataurl/jpeg') {
             outCanvas = document.createElement('canvas');
             outCanvas.width = fullCanvas.width;
             outCanvas.height = fullCanvas.height;
@@ -1136,12 +1731,15 @@
             jCtx.drawImage(fullCanvas, 0, 0);
           }
 
-          if (mimeType === 'dataurl/jpeg') {
-            var jpgUrl = outCanvas.toDataURL('image/jpeg', 0.92);
+          if (mimeType === 'dataurl/jpeg' || mimeType === 'dataurl/png') {
+            var outUrl =
+              mimeType === 'dataurl/jpeg'
+                ? outCanvas.toDataURL('image/jpeg', 0.92)
+                : outCanvas.toDataURL('image/png');
             cleanCanvas.width = 0;
             fullCanvas.width = 0;
             if (outCanvas !== fullCanvas) outCanvas.width = 0;
-            resolve(jpgUrl);
+            resolve(outUrl);
             return;
           }
 
@@ -1168,6 +1766,7 @@
 
   function exportLiveOverlay(action) {
     if (!liveState || liveState.isExporting) return;
+    closeLiveTextEditor(true);
     liveState.isExporting = true;
 
     if (action === 'copy') {
@@ -1219,23 +1818,33 @@
       return;
     }
 
-    if (action === 'jpg') {
-      renderBakedLiveExport('image/jpeg')
-        .then(function (blob) {
-          var url = URL.createObjectURL(blob);
+    if (action === 'save') {
+      var fmt = liveState.saveFormat || 'image/png';
+      var ext = fmt === 'image/jpeg' ? 'jpg' : 'png';
+      var dataUrlType = fmt === 'image/jpeg' ? 'dataurl/jpeg' : 'dataurl/png';
+      renderBakedLiveExport(dataUrlType)
+        .then(function (outDataUrl) {
           var link = document.createElement('a');
-          link.href = url;
-          link.download = 'snipmark-live-' + Date.now() + '.jpg';
+          link.href = outDataUrl;
+          link.download = 'snipmark-live-' + Date.now() + '.' + ext;
           document.body.appendChild(link);
           link.click();
           document.body.removeChild(link);
-          setTimeout(function () {
-            URL.revokeObjectURL(url);
-          }, 1500);
-          showLiveToast('Stažen soubor JPG včetně anotací a rozmazání.', false);
+
+          window.dispatchEvent(
+            new CustomEvent('snipmark:saved', {
+              detail: {
+                dataUrl: outDataUrl,
+                format: fmt,
+                crop: liveState ? liveState.cropRect : null,
+                shapesCount: liveState ? liveState.shapes.length : 0,
+              },
+            })
+          );
+          showLiveToast('Výstřižek uložen jako ' + ext.toUpperCase() + '.', false);
         })
         .catch(function () {
-          showLiveToast('Nepodařilo se vytvořit JPG výstřižek.', true);
+          showLiveToast('Nepodařilo se uložit výstřižek.', true);
         })
         .finally(function () {
           if (liveState) liveState.isExporting = false;
@@ -1292,6 +1901,7 @@
                 if (typeof s.arrowEndX === 'number') copy.arrowEndX = (s.arrowEndX - offsetX) * scaleX;
                 if (typeof s.arrowEndY === 'number') copy.arrowEndY = (s.arrowEndY - offsetY) * scaleY;
                 if (typeof s.radius === 'number') copy.radius = s.radius * scaleX;
+                if (typeof s.fontSize === 'number') copy.fontSize = Math.round(s.fontSize * scaleX);
                 if (s.points) {
                   copy.points = s.points.map(function (p) {
                     return { x: (p.x - offsetX) * scaleX, y: (p.y - offsetY) * scaleY };
@@ -1317,8 +1927,19 @@
     }
   }
 
+  function clampToolbarPosition(toolbar, left, top) {
+    var rect = toolbar.getBoundingClientRect();
+    var w = rect.width || 480;
+    var h = rect.height || 46;
+    return {
+      x: Math.max(8, Math.min(window.innerWidth - w - 8, left)),
+      y: Math.max(8, Math.min(window.innerHeight - h - 8, top)),
+    };
+  }
+
   function closeLiveOverlay() {
     if (!liveState) return;
+    closeLiveTextEditor(false);
     if (liveState.toastTimer) clearTimeout(liveState.toastTimer);
     if (liveState.resizeHandler) {
       window.removeEventListener('resize', liveState.resizeHandler);
@@ -1357,8 +1978,13 @@
 
     var handlesLayer = document.createElement('div');
     handlesLayer.setAttribute('data-snipmark-ignore', 'true');
-    handlesLayer.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
+    handlesLayer.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:35;';
     root.appendChild(handlesLayer);
+
+    var textEditorLayer = document.createElement('div');
+    textEditorLayer.setAttribute('data-snipmark-ignore', 'true');
+    textEditorLayer.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:30;';
+    root.appendChild(textEditorLayer);
 
     var toolbar = document.createElement('div');
     toolbar.setAttribute('data-snipmark-ignore', 'true');
@@ -1367,6 +1993,49 @@
     toolbar.addEventListener('pointerdown', function (e) {
       e.stopPropagation();
     });
+
+    // Úchyt pro přetažení plovoucí lišty kamkoli po obrazovce
+    var dragHandle = document.createElement('button');
+    dragHandle.type = 'button';
+    dragHandle.title = 'Tažením přesunete lištu kamkoli po obrazovce';
+    dragHandle.setAttribute('aria-label', 'Přesunout lištu');
+    dragHandle.innerHTML = GRIP_SVG;
+    dragHandle.style.cssText =
+      'display:inline-flex;align-items:center;justify-content:center;width:22px;height:30px;border-radius:6px;border:none;background:transparent;color:#94a3b8;cursor:grab;padding:0;flex-shrink:0;';
+    dragHandle.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 || !liveState) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var rect = toolbar.getBoundingClientRect();
+      toolbar.style.transform = 'none';
+      toolbar.style.left = rect.left + 'px';
+      toolbar.style.top = rect.top + 'px';
+      liveState.toolbarCustomPos = { x: rect.left, y: rect.top };
+      dragHandle.style.cursor = 'grabbing';
+
+      var startX = e.clientX;
+      var startY = e.clientY;
+      var origX = rect.left;
+      var origY = rect.top;
+
+      var onMove = function (ev) {
+        if (!liveState) return;
+        var clamped = clampToolbarPosition(toolbar, origX + (ev.clientX - startX), origY + (ev.clientY - startY));
+        toolbar.style.left = clamped.x + 'px';
+        toolbar.style.top = clamped.y + 'px';
+        liveState.toolbarCustomPos = clamped;
+      };
+      var onUp = function () {
+        dragHandle.style.cursor = 'grab';
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    toolbar.appendChild(dragHandle);
 
     LIVE_TOOLS.forEach(function (tool) {
       var btn = document.createElement('button');
@@ -1380,6 +2049,9 @@
       btn.addEventListener('click', function () {
         if (!liveState) return;
         liveState.activeTool = tool.id;
+        if (tool.id !== 'textbox') {
+          closeLiveTextEditor(true);
+        }
         syncLiveToolbarState();
       });
       toolbar.appendChild(btn);
@@ -1414,7 +2086,19 @@
       cb.addEventListener('click', function () {
         if (!liveState) return;
         liveState.activeColor = hex;
-        syncLiveToolbarState();
+        if (liveState.selectedId) {
+          for (var sIdx = 0; sIdx < liveState.shapes.length; sIdx++) {
+            var sel = liveState.shapes[sIdx];
+            if (sel.id === liveState.selectedId) {
+              if (sel.type !== 'blur' && sel.color !== hex) {
+                liveState.history.push(cloneShapes(liveState.shapes));
+                sel.color = hex;
+              }
+              break;
+            }
+          }
+        }
+        renderLiveOverlayScene();
       });
       toolbar.appendChild(cb);
     });
@@ -1425,7 +2109,7 @@
 
     var copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.title = 'Zkopírovat výstřižek do schránky (Ctrl+C)';
+    copyBtn.title = 'Zkopírovat stránku nebo výřez do schránky (Ctrl+C)';
     copyBtn.textContent = 'Kopírovat (Ctrl+C)';
     copyBtn.style.cssText =
       'display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;';
@@ -1434,16 +2118,33 @@
     });
     toolbar.appendChild(copyBtn);
 
-    var jpgBtn = document.createElement('button');
-    jpgBtn.type = 'button';
-    jpgBtn.title = 'Stáhnout jako JPG';
-    jpgBtn.textContent = 'JPG';
-    jpgBtn.style.cssText =
-      'display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;';
-    jpgBtn.addEventListener('click', function () {
-      exportLiveOverlay('jpg');
+    var formatBtn = document.createElement('button');
+    formatBtn.type = 'button';
+    formatBtn.title = 'Přepnout formát uložení (PNG / JPG)';
+    formatBtn.textContent = 'PNG';
+    formatBtn.style.cssText =
+      'display:inline-flex;align-items:center;padding:6px 8px;border-radius:8px 0 0 8px;border:1px solid #334155;border-right:none;background:#0f172a;color:#cbd5e1;font-family:ui-monospace,monospace;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;';
+    formatBtn.addEventListener('click', function () {
+      if (!liveState) return;
+      liveState.saveFormat = liveState.saveFormat === 'image/png' ? 'image/jpeg' : 'image/png';
+      formatBtn.textContent = liveState.saveFormat === 'image/jpeg' ? 'JPG' : 'PNG';
     });
-    toolbar.appendChild(jpgBtn);
+
+    var saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.title = 'Uložit výstřižek do souboru';
+    saveBtn.textContent = 'Uložit';
+    saveBtn.style.cssText =
+      'display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border-radius:0 8px 8px 0;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;';
+    saveBtn.addEventListener('click', function () {
+      exportLiveOverlay('save');
+    });
+
+    var saveGroup = document.createElement('div');
+    saveGroup.style.cssText = 'display:inline-flex;align-items:stretch;';
+    saveGroup.appendChild(formatBtn);
+    saveGroup.appendChild(saveBtn);
+    toolbar.appendChild(saveGroup);
 
     var editorBtn = document.createElement('button');
     editorBtn.type = 'button';
@@ -1480,7 +2181,12 @@
       blurLayer: blurLayer,
       canvas: canvas,
       handlesLayer: handlesLayer,
+      textEditorLayer: textEditorLayer,
+      textEditorEl: null,
+      editingTextId: null,
       toolbar: toolbar,
+      toolbarCustomPos: null,
+      saveFormat: 'image/png',
       clearCropBtn: clearCropBtn,
       toastEl: toastEl,
       toastTimer: null,
@@ -1499,6 +2205,16 @@
       origCrop: null,
       isExporting: false,
       resizeHandler: function () {
+        if (liveState && liveState.toolbarCustomPos) {
+          var clamped = clampToolbarPosition(
+            toolbar,
+            liveState.toolbarCustomPos.x,
+            liveState.toolbarCustomPos.y
+          );
+          toolbar.style.left = clamped.x + 'px';
+          toolbar.style.top = clamped.y + 'px';
+          liveState.toolbarCustomPos = clamped;
+        }
         renderLiveOverlayScene();
       },
     };
@@ -1519,8 +2235,20 @@
       if (liveState.history.length > 30) liveState.history.shift();
     }
 
+    canvas.addEventListener('dblclick', function (e) {
+      if (!liveState) return;
+      var pt = getPt(e);
+      var hit = findLiveShapeAtPoint(liveState.shapes, pt.x, pt.y);
+      if (hit && hit.type === 'textbox') {
+        openLiveTextEditor(hit.id);
+      }
+    });
+
     canvas.addEventListener('pointerdown', function (e) {
       if (!liveState || e.button !== 0) return;
+      if (liveState.editingTextId) {
+        closeLiveTextEditor(true);
+      }
       canvas.setPointerCapture(e.pointerId);
       var pt = getPt(e);
       liveState.dragStart = pt;
@@ -1595,13 +2323,17 @@
           arrowEndX: pt.x,
           arrowEndY: pt.y,
         };
-      } else if (liveState.activeTool === 'blur' || liveState.activeTool === 'rect') {
+      } else if (
+        liveState.activeTool === 'blur' ||
+        liveState.activeTool === 'rect' ||
+        liveState.activeTool === 'textbox'
+      ) {
         liveState.mode = 'drawing';
         liveState.draftShape = {
           id: 'live-' + liveState.activeTool + '-' + Date.now(),
           type: liveState.activeTool,
           color: liveState.activeColor,
-          strokeWidth: 3,
+          strokeWidth: liveState.activeTool === 'textbox' ? 2.5 : 3,
           scale: 1,
           x: pt.x,
           y: pt.y,
@@ -1611,13 +2343,22 @@
         if (liveState.activeTool === 'blur') {
           liveState.draftShape.blurRadius = 10;
           liveState.draftShape.blurMode = 'gaussian';
+        } else if (liveState.activeTool === 'textbox') {
+          liveState.draftShape.text = '';
+          liveState.draftShape.fontSize = 15;
+          liveState.draftShape.blocks = [{ id: 'tb-' + Date.now(), kind: 'text', text: '' }];
         }
       } else if (liveState.activeTool === 'pen' || liveState.activeTool === 'highlighter') {
         liveState.mode = 'drawing';
         liveState.draftShape = {
           id: 'live-' + liveState.activeTool + '-' + Date.now(),
           type: liveState.activeTool,
-          color: liveState.activeTool === 'highlighter' ? '#eab308' : liveState.activeColor,
+          color:
+            liveState.activeTool === 'highlighter'
+              ? liveState.activeColor === '#0f172a'
+                ? '#eab308'
+                : liveState.activeColor
+              : liveState.activeColor,
           strokeWidth: liveState.activeTool === 'highlighter' ? 18 : 4,
           scale: 1,
           points: [{ x: pt.x, y: pt.y }],
@@ -1637,7 +2378,7 @@
           scale: 1,
           x: pt.x,
           y: pt.y,
-          radius: 42,
+          radius: 24,
           pinNumber: nextNum,
         };
         liveState.shapes.push(pin);
@@ -1711,7 +2452,7 @@
         if (ds.type === 'arrow') {
           ds.arrowEndX = pt.x;
           ds.arrowEndY = pt.y;
-        } else if (ds.type === 'blur' || ds.type === 'rect') {
+        } else if (ds.type === 'blur' || ds.type === 'rect' || ds.type === 'textbox') {
           ds.width = pt.x - (ds.x || 0);
           ds.height = pt.y - (ds.y || 0);
         } else if (ds.type === 'pen' || ds.type === 'highlighter') {
@@ -1731,6 +2472,13 @@
             sh.y = (orig.y || 0) + dy;
             sh.arrowEndX = (typeof orig.arrowEndX === 'number' ? orig.arrowEndX : orig.x || 0) + dx;
             sh.arrowEndY = (typeof orig.arrowEndY === 'number' ? orig.arrowEndY : orig.y || 0) + dy;
+          } else if (sh.type === 'pin' || sh.type === 'textbox') {
+            sh.x = (orig.x || 0) + dx;
+            sh.y = (orig.y || 0) + dy;
+            if (typeof orig.arrowEndX === 'number' && typeof orig.arrowEndY === 'number') {
+              sh.arrowEndX = orig.arrowEndX + dx;
+              sh.arrowEndY = orig.arrowEndY + dy;
+            }
           } else if (sh.type === 'pen' || sh.type === 'highlighter') {
             sh.points = (orig.points || []).map(function (p) {
               return { x: p.x + dx, y: p.y + dy };
@@ -1738,6 +2486,25 @@
           } else {
             sh.x = (orig.x || 0) + dx;
             sh.y = (orig.y || 0) + dy;
+          }
+          break;
+        }
+        renderLiveOverlayScene();
+        return;
+      }
+
+      if (liveState.mode === 'resizing_se' && liveState.selectedId && liveState.origShape) {
+        var rOrig = liveState.origShape;
+        for (var rIdx = 0; rIdx < liveState.shapes.length; rIdx++) {
+          var rSh = liveState.shapes[rIdx];
+          if (rSh.id !== liveState.selectedId) continue;
+          if (rSh.type === 'pin') {
+            rSh.radius = Math.round(Math.max(11, Math.min(80, (rOrig.radius || 24) + (dx + dy) / 2)));
+          } else {
+            var minW = rSh.type === 'textbox' ? 100 : 20;
+            var minH = rSh.type === 'textbox' ? 40 : 18;
+            rSh.width = Math.max(minW, (rOrig.width || 60) + dx);
+            rSh.height = Math.max(minH, (rOrig.height || 40) + dy);
           }
           break;
         }
@@ -1757,7 +2524,10 @@
         return;
       }
 
-      if (liveState.mode === 'moving_arrow_end' && liveState.selectedId) {
+      if (
+        (liveState.mode === 'moving_arrow_end' || liveState.mode === 'pulling_pin_arrow') &&
+        liveState.selectedId
+      ) {
         for (var k = 0; k < liveState.shapes.length; k++) {
           if (liveState.shapes[k].id === liveState.selectedId) {
             liveState.shapes[k].arrowEndX = pt.x;
@@ -1774,21 +2544,33 @@
       if (liveState.mode === 'cropping' && liveState.draftCrop) {
         if (liveState.draftCrop.width >= 12 && liveState.draftCrop.height >= 12) {
           liveState.cropRect = liveState.draftCrop;
-          showLiveToast('Výřez nastaven — stiskněte Ctrl+C, JPG nebo Otevřít v editoru.', false);
+          showLiveToast('Výřez nastaven — stiskněte Ctrl+C, Uložit nebo Otevřít v editoru.', false);
         }
         liveState.draftCrop = null;
       } else if (liveState.mode === 'drawing' && liveState.draftShape) {
         var ds = liveState.draftShape;
-        if (ds.type === 'blur' || ds.type === 'rect') {
+        if (ds.type === 'blur' || ds.type === 'rect' || ds.type === 'textbox') {
           var rawW = ds.width || 0;
           var rawH = ds.height || 0;
-          if (Math.abs(rawW) >= 8 || Math.abs(rawH) >= 8) {
-            ds.x = rawW >= 0 ? ds.x : ds.x + rawW;
-            ds.y = rawH >= 0 ? ds.y : ds.y + rawH;
-            ds.width = Math.max(20, Math.abs(rawW));
-            ds.height = Math.max(18, Math.abs(rawH));
+          var isQuickTextClick = ds.type === 'textbox' && Math.abs(rawW) < 18 && Math.abs(rawH) < 18;
+          if (ds.type !== 'textbox' && Math.abs(rawW) < 8 && Math.abs(rawH) < 8) {
+            liveState.draftShape = null;
+          } else {
+            ds.x = isQuickTextClick ? ds.x : rawW >= 0 ? ds.x : ds.x + rawW;
+            ds.y = isQuickTextClick ? ds.y : rawH >= 0 ? ds.y : ds.y + rawH;
+            ds.width = isQuickTextClick ? 220 : Math.max(ds.type === 'textbox' ? 110 : 20, Math.abs(rawW));
+            ds.height = isQuickTextClick ? 58 : Math.max(ds.type === 'textbox' ? 42 : 18, Math.abs(rawH));
             liveState.shapes.push(ds);
             liveState.selectedId = ds.id;
+            liveState.draftShape = null;
+            liveState.mode = 'none';
+            liveState.origShape = null;
+            liveState.origCrop = null;
+            renderLiveOverlayScene();
+            if (ds.type === 'textbox') {
+              openLiveTextEditor(ds.id);
+            }
+            return;
           }
         } else if (ds.type === 'arrow') {
           var ax1 = ds.x || 0;
@@ -1819,7 +2601,7 @@
     canvas.addEventListener('pointercancel', finishPointer);
 
     renderLiveOverlayScene();
-    showLiveToast('Živá vrstva aktivní — kreslete přímo na stránku. Pro výřez zvolte ikonu ořezu.', false);
+    showLiveToast('Živá vrstva aktivní — kreslete na stránku, táhnutím za úchyt přesunete lištu.', false);
   }
 
   window.addEventListener('message', function (event) {
@@ -1935,11 +2717,15 @@
     btn.style.transition = 'transform 150ms ease, opacity 150ms ease, background 150ms ease';
 
     btn.addEventListener('click', function () {
-      window.SnipMark.open();
+      if (config.launchMode === 'live') {
+        window.SnipMark.openLive();
+      } else {
+        window.SnipMark.open();
+      }
     });
 
     var lBtn = null;
-    if (config.liveButton) {
+    if (config.launchMode === 'both') {
       lBtn = document.createElement('button');
       lBtn.type = 'button';
       lBtn.setAttribute('data-snipmark-ignore', 'true');
@@ -1973,114 +2759,118 @@
       });
     }
 
-    var dBtn = document.createElement('button');
-    dBtn.type = 'button';
-    dBtn.setAttribute('data-snipmark-ignore', 'true');
-    dBtn.setAttribute('aria-haspopup', 'menu');
-    dBtn.setAttribute('aria-expanded', 'false');
-    dBtn.style.display = 'inline-flex';
-    dBtn.style.alignItems = 'center';
-    dBtn.style.justifyContent = 'center';
-    dBtn.style.gap = '4px';
-    dBtn.style.padding = chosenSize.delayPadding;
-    if (chosenSize.delayHeight) dBtn.style.height = chosenSize.delayHeight;
-    dBtn.style.borderRadius = chosenSize.delayRadius;
-    dBtn.style.border = '1px solid rgba(15,23,42,0.14)';
-    dBtn.style.background = '#ffffff';
-    dBtn.style.color = '#475569';
-    dBtn.style.fontFamily = 'system-ui, -apple-system, sans-serif';
-    dBtn.style.fontSize = chosenSize.delayFontSize;
-    dBtn.style.lineHeight = chosenSize.lineHeight;
-    dBtn.style.fontWeight = '600';
-    dBtn.style.cursor = 'pointer';
-    dBtn.style.boxShadow = '0 8px 24px rgba(15, 23, 42, 0.14)';
-    dBtn.style.transition = 'opacity 150ms ease, border-color 150ms ease';
+    var dBtn = null;
+    var menu = null;
+    if (config.launchMode !== 'live') {
+      dBtn = document.createElement('button');
+      dBtn.type = 'button';
+      dBtn.setAttribute('data-snipmark-ignore', 'true');
+      dBtn.setAttribute('aria-haspopup', 'menu');
+      dBtn.setAttribute('aria-expanded', 'false');
+      dBtn.style.display = 'inline-flex';
+      dBtn.style.alignItems = 'center';
+      dBtn.style.justifyContent = 'center';
+      dBtn.style.gap = '4px';
+      dBtn.style.padding = chosenSize.delayPadding;
+      if (chosenSize.delayHeight) dBtn.style.height = chosenSize.delayHeight;
+      dBtn.style.borderRadius = chosenSize.delayRadius;
+      dBtn.style.border = '1px solid rgba(15,23,42,0.14)';
+      dBtn.style.background = '#ffffff';
+      dBtn.style.color = '#475569';
+      dBtn.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+      dBtn.style.fontSize = chosenSize.delayFontSize;
+      dBtn.style.lineHeight = chosenSize.lineHeight;
+      dBtn.style.fontWeight = '600';
+      dBtn.style.cursor = 'pointer';
+      dBtn.style.boxShadow = '0 8px 24px rgba(15, 23, 42, 0.14)';
+      dBtn.style.transition = 'opacity 150ms ease, border-color 150ms ease';
 
-    var menu = document.createElement('div');
-    menu.setAttribute('data-snipmark-ignore', 'true');
-    menu.setAttribute('role', 'menu');
-    menu.style.position = 'absolute';
-    menu.style.display = 'none';
-    menu.style.minWidth = '156px';
-    menu.style.background = '#ffffff';
-    menu.style.border = '1px solid #e2e8f0';
-    menu.style.borderRadius = '10px';
-    menu.style.boxShadow = '0 12px 32px rgba(15, 23, 42, 0.18)';
-    menu.style.padding = '4px 0';
-    menu.style.zIndex = '2147483647';
+      menu = document.createElement('div');
+      menu.setAttribute('data-snipmark-ignore', 'true');
+      menu.setAttribute('role', 'menu');
+      menu.style.position = 'absolute';
+      menu.style.display = 'none';
+      menu.style.minWidth = '156px';
+      menu.style.background = '#ffffff';
+      menu.style.border = '1px solid #e2e8f0';
+      menu.style.borderRadius = '10px';
+      menu.style.boxShadow = '0 12px 32px rgba(15, 23, 42, 0.18)';
+      menu.style.padding = '4px 0';
+      menu.style.zIndex = '2147483647';
 
-    if (config.position === 'top-right') {
-      menu.style.top = 'calc(100% + 8px)';
-      menu.style.right = '0';
-    } else if (config.position === 'bottom-left') {
-      menu.style.bottom = 'calc(100% + 8px)';
-      menu.style.left = '0';
-    } else {
-      menu.style.bottom = 'calc(100% + 8px)';
-      menu.style.right = '0';
-    }
+      if (config.position === 'top-right') {
+        menu.style.top = 'calc(100% + 8px)';
+        menu.style.right = '0';
+      } else if (config.position === 'bottom-left') {
+        menu.style.bottom = 'calc(100% + 8px)';
+        menu.style.left = '0';
+      } else {
+        menu.style.bottom = 'calc(100% + 8px)';
+        menu.style.right = '0';
+      }
 
-    var menuHeader = document.createElement('div');
-    menuHeader.textContent = 'Zpoždění snímku';
-    menuHeader.style.padding = '6px 12px';
-    menuHeader.style.fontSize = '11px';
-    menuHeader.style.fontWeight = '600';
-    menuHeader.style.color = '#64748b';
-    menuHeader.style.borderBottom = '1px solid #f1f5f9';
-    menu.appendChild(menuHeader);
+      var menuHeader = document.createElement('div');
+      menuHeader.textContent = 'Zpoždění snímku';
+      menuHeader.style.padding = '6px 12px';
+      menuHeader.style.fontSize = '11px';
+      menuHeader.style.fontWeight = '600';
+      menuHeader.style.color = '#64748b';
+      menuHeader.style.borderBottom = '1px solid #f1f5f9';
+      menu.appendChild(menuHeader);
 
-    DELAY_OPTIONS.forEach(function (sec) {
-      var item = document.createElement('button');
-      item.type = 'button';
-      item.setAttribute('role', 'menuitemradio');
-      item.setAttribute('data-delay-value', String(sec));
-      item.style.width = '100%';
-      item.style.display = 'flex';
-      item.style.alignItems = 'center';
-      item.style.justifyContent = 'space-between';
-      item.style.padding = '7px 12px';
-      item.style.border = 'none';
-      item.style.background = 'transparent';
-      item.style.fontSize = '12px';
-      item.style.cursor = 'pointer';
-      item.style.textAlign = 'left';
-      item.style.fontFamily = 'system-ui, -apple-system, sans-serif';
-      item.innerHTML =
-        '<span>' +
-        (sec === 0 ? 'Okamžitě' : 'Za ' + sec + ' sekund') +
-        '</span>' +
-        '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;opacity:0.8;">' +
-        sec +
-        ' s</span>';
+      DELAY_OPTIONS.forEach(function (sec) {
+        var item = document.createElement('button');
+        item.type = 'button';
+        item.setAttribute('role', 'menuitemradio');
+        item.setAttribute('data-delay-value', String(sec));
+        item.style.width = '100%';
+        item.style.display = 'flex';
+        item.style.alignItems = 'center';
+        item.style.justifyContent = 'space-between';
+        item.style.padding = '7px 12px';
+        item.style.border = 'none';
+        item.style.background = 'transparent';
+        item.style.fontSize = '12px';
+        item.style.cursor = 'pointer';
+        item.style.textAlign = 'left';
+        item.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+        item.innerHTML =
+          '<span>' +
+          (sec === 0 ? 'Okamžitě' : 'Za ' + sec + ' sekund') +
+          '</span>' +
+          '<span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;opacity:0.8;">' +
+          sec +
+          ' s</span>';
 
-      item.addEventListener('click', function (e) {
-        e.stopPropagation();
-        currentDelay = sec;
-        updateDelayButtonLabel();
-        renderTriggerButtonState(null);
-        closeDelayMenu();
+        item.addEventListener('click', function (e) {
+          e.stopPropagation();
+          currentDelay = sec;
+          updateDelayButtonLabel();
+          renderTriggerButtonState(null);
+          closeDelayMenu();
+        });
+        menu.appendChild(item);
       });
-      menu.appendChild(item);
-    });
 
-    dBtn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      if (activeCancelFn) return;
-      isDelayMenuOpen = !isDelayMenuOpen;
-      menu.style.display = isDelayMenuOpen ? 'block' : 'none';
-      dBtn.setAttribute('aria-expanded', isDelayMenuOpen ? 'true' : 'false');
-    });
+      dBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        if (activeCancelFn) return;
+        isDelayMenuOpen = !isDelayMenuOpen;
+        menu.style.display = isDelayMenuOpen ? 'block' : 'none';
+        dBtn.setAttribute('aria-expanded', isDelayMenuOpen ? 'true' : 'false');
+      });
+    }
 
     if (config.position === 'bottom-left') {
       wrap.appendChild(btn);
       if (lBtn) wrap.appendChild(lBtn);
-      wrap.appendChild(dBtn);
+      if (dBtn) wrap.appendChild(dBtn);
     } else {
-      wrap.appendChild(dBtn);
+      if (dBtn) wrap.appendChild(dBtn);
       if (lBtn) wrap.appendChild(lBtn);
       wrap.appendChild(btn);
     }
-    wrap.appendChild(menu);
+    if (menu) wrap.appendChild(menu);
 
     document.body.appendChild(wrap);
     widgetWrap = wrap;
@@ -2142,10 +2932,19 @@
     },
   };
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', createFloatingButton);
-  } else {
+  function initSnipMark() {
     createFloatingButton();
+    if (config.autoOpen === 'live') {
+      window.SnipMark.openLive();
+    } else if (config.autoOpen === 'editor') {
+      window.SnipMark.open();
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initSnipMark);
+  } else {
+    initSnipMark();
   }
 
   window.addEventListener('keydown', function (e) {
@@ -2172,6 +2971,9 @@
       if ((e.key === 'Delete' || e.key === 'Backspace') && !isInput && liveState.selectedId) {
         e.preventDefault();
         liveState.history.push(cloneShapes(liveState.shapes));
+        if (liveState.editingTextId === liveState.selectedId) {
+          closeLiveTextEditor(false);
+        }
         liveState.shapes = liveState.shapes.filter(function (s) {
           return s.id !== liveState.selectedId;
         });
@@ -2182,7 +2984,9 @@
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (liveState.cropRect && liveState.activeTool === 'crop') {
+        if (liveState.editingTextId) {
+          closeLiveTextEditor(true);
+        } else if (liveState.cropRect && liveState.activeTool === 'crop') {
           liveState.cropRect = null;
           renderLiveOverlayScene();
         } else {
@@ -2203,7 +3007,11 @@
     }
     if (config.shortcut === 'Alt+S' && e.altKey && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      window.SnipMark.open();
+      if (config.launchMode === 'editor') {
+        window.SnipMark.open();
+      } else {
+        window.SnipMark.openLive();
+      }
     }
   });
 })();

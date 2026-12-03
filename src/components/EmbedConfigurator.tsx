@@ -1,7 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Clock, Copy, ExternalLink, Layers, Loader2, Play, Scissors, X } from 'lucide-react';
-import { CAPTURE_DELAY_OPTIONS, EmbedButtonSize, EmbedConfig } from '../types';
+import {
+  Bookmark,
+  Check,
+  Clock,
+  Copy,
+  ExternalLink,
+  Layers,
+  Loader2,
+  Play,
+  Scissors,
+  X,
+} from 'lucide-react';
+import {
+  AnnotationShape,
+  CAPTURE_DELAY_OPTIONS,
+  EmbedButtonSize,
+  EmbedConfig,
+  EmbedLaunchMode,
+} from '../types';
 import { captureDomElement } from '../services/captureService';
+import LivePageOverlay from './LivePageOverlay';
 
 interface EmbedConfiguratorProps {
   onNotify: (message: string, tone?: 'neutral' | 'success' | 'error') => void;
@@ -44,6 +62,28 @@ const SIZE_OPTIONS: {
   },
 ];
 
+const LAUNCH_MODE_OPTIONS: {
+  value: EmbedLaunchMode;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    value: 'live',
+    label: 'Plovoucí lišta na stránce (Doporučeno)',
+    hint: 'Anotujete přímo nad stránkou bez otevírání nového okna.',
+  },
+  {
+    value: 'editor',
+    label: 'Rovnou do editoru',
+    hint: 'Po kliknutí rovnou pořídí snímek a otevře plný editor.',
+  },
+  {
+    value: 'both',
+    label: 'Obě tlačítka',
+    hint: 'Zobrazí samostatné tlačítko pro živou lištu i plný editor.',
+  },
+];
+
 function getContrastTextColor(hex: string): string {
   const clean = hex.replace('#', '');
   const full =
@@ -65,22 +105,26 @@ function getContrastTextColor(hex: string): string {
 export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) {
   const [config, setConfig] = useState<EmbedConfig>({
     position: 'bottom-right',
-    buttonLabel: 'Výstřižek & Anotace',
+    buttonLabel: 'Anotovat stránku',
     buttonSize: 'large',
     shortcut: 'Alt+S',
     accentColor: '#2563EB',
     captureDelay: 0,
     showLiveButton: true,
+    launchMode: 'live',
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isTestingIframe, setIsTestingIframe] = useState<boolean>(false);
+  const [isTestingLive, setIsTestingLive] = useState<boolean>(false);
   const [iframeDataUrl, setIframeDataUrl] = useState<string | null>(null);
+  const [iframeShapes, setIframeShapes] = useState<AnnotationShape[]>([]);
   const [isCapturingTest, setIsCapturingTest] = useState<boolean>(false);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://vase-aplikace.app';
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://vase-aplikace.app';
 
   const activeSizeOption =
     SIZE_OPTIONS.find((opt) => opt.value === config.buttonSize) ?? SIZE_OPTIONS[2];
@@ -88,33 +132,46 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
 
   const scriptSnippet = `<script
   src="${origin}/embed.js"
+  data-launch="${config.launchMode}"
   data-position="${config.position}"
   data-label="${config.buttonLabel}"
   data-size="${config.buttonSize}"
   data-shortcut="${config.shortcut}"
   data-accent="${config.accentColor}"
   data-delay="${config.captureDelay}"
-  data-live="${config.showLiveButton ? 'true' : 'false'}"
 ></script>`;
+
+  const bookmarkletHref = `javascript:(function(){if(window.SnipMark){window.SnipMark.openLive();return;}var s=document.createElement('script');s.src='${origin}/embed.js';s.setAttribute('data-auto-open','live');s.setAttribute('data-bookmarklet','true');s.setAttribute('data-launch','live');document.body.appendChild(s);})();`;
 
   const openCallSnippet =
     config.captureDelay > 0
       ? `window.SnipMark?.open({ delay: ${config.captureDelay} })`
       : 'window.SnipMark?.open()';
 
-  const customButtonSnippet = `<button type="button" onclick="${openCallSnippet}">
+  const customButtonSnippet =
+    config.launchMode === 'live'
+      ? `<button type="button" onclick="window.SnipMark?.openLive()">
   ${config.buttonLabel}
-</button>
-<button type="button" onclick="window.SnipMark?.openLive()">
+</button>`
+      : config.launchMode === 'editor'
+      ? `<button type="button" onclick="${openCallSnippet}">
+  ${config.buttonLabel}
+</button>`
+      : `<button type="button" onclick="window.SnipMark?.openLive()">
   Živá vrstva
+</button>
+<button type="button" onclick="${openCallSnippet}">
+  ${config.buttonLabel}
 </button>`;
 
   const vibePrompt = `Napoj do této webové aplikace můj externí anotační nástroj SnipMark:
 1. Do souboru index.html před uzavírací tag </body> vlož skript:
-   <script src="${origin}/embed.js" data-position="${config.position}" data-label="${config.buttonLabel}" data-size="${config.buttonSize}" data-shortcut="${config.shortcut}" data-accent="${config.accentColor}" data-delay="${config.captureDelay}" data-live="${config.showLiveButton ? 'true' : 'false'}"></script>
-2. Pokud je pozice nastavena na "custom", přidej do horního menu aplikace tlačítka "${config.buttonLabel}" (volá ${openCallSnippet}) a "Živá vrstva" (volá window.SnipMark?.openLive()).
-3. Plovoucí tlačítko "Živá vrstva" umožní kreslit anotace přímo nad stránkou aplikace bez otevírání prohlížečového okna, vyříznout oblast a zkopírovat přes Ctrl+C, stáhnout JPG nebo otevřít v editoru.
-4. Volitelně můžeš poslouchat na událost window.addEventListener('snipmark:saved', (e) => console.log(e.detail.dataUrl)).`;
+   <script src="${origin}/embed.js" data-launch="${config.launchMode}" data-position="${config.position}" data-label="${config.buttonLabel}" data-size="${config.buttonSize}" data-shortcut="${config.shortcut}" data-accent="${config.accentColor}" data-delay="${config.captureDelay}"></script>
+2. Pokud je pozice nastavena na "custom", přidej do horního menu tlačítko "${config.buttonLabel}" volající ${
+    config.launchMode === 'editor' ? openCallSnippet : 'window.SnipMark?.openLive()'
+  }.
+3. Plovoucí lišta umožní anotovat přímo nad stránkou (šipky, text T s paprskem, rozmazání, výřez oblasti), měnit velikost prvků, kopírovat přes Ctrl+C, uložit PNG/JPG nebo vše předat do editoru.
+4. Volitelně můžeš naslouchat na událost window.addEventListener('snipmark:saved', (e) => console.log(e.detail.dataUrl)).`;
 
   const handleCopy = async (id: string, text: string) => {
     try {
@@ -139,12 +196,14 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
             type: 'LOAD_SCREENSHOT',
             dataUrl: iframeDataUrl,
             title: 'Test embed vrstvy (iframe + postMessage)',
+            shapes: iframeShapes,
           },
           '*'
         );
       } else if (msg.type === 'CLOSE_ANNOTATOR') {
         setIsTestingIframe(false);
         setIframeDataUrl(null);
+        setIframeShapes([]);
         onNotify('Embed iframe vrstva byla zavřena zprávou CLOSE_ANNOTATOR.');
       } else if (msg.type === 'ANNOTATION_SAVED') {
         onNotify('Nadřazená aplikace přijala hotový výstřižek přes postMessage.', 'success');
@@ -152,13 +211,14 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [isTestingIframe, iframeDataUrl, onNotify]);
+  }, [isTestingIframe, iframeDataUrl, iframeShapes, onNotify]);
 
   const handleRunIframeTest = async () => {
     if (!containerRef.current) return;
     setIsCapturingTest(true);
     try {
       const captured = await captureDomElement(containerRef.current);
+      setIframeShapes([]);
       setIframeDataUrl(captured.dataUrl);
       setIsTestingIframe(true);
     } catch {
@@ -169,7 +229,7 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
   };
 
   return (
-    <div ref={containerRef} className="flex-1 overflow-y-auto bg-slate-50">
+    <div ref={containerRef} className="relative flex-1 overflow-y-auto bg-slate-50">
       <div className="max-w-5xl mx-auto px-6 py-8 space-y-8">
         {/* Úvod */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
@@ -178,24 +238,34 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
               Napojení do dalších webových aplikací
             </h1>
             <p className="mt-1.5 text-sm text-slate-600">
-              Soubor <code className="font-mono text-xs text-slate-800">/embed.js</code> je součástí
-              této aplikace. Po vložení do jakékoli vaší vibe-coded webové aplikace vyfotí stránku a
-              otevře nad ní izolovanou vrstvu s tímto editorem přes <code className="font-mono text-xs text-slate-800">iframe</code> a <code className="font-mono text-xs text-slate-800">postMessage</code>.
+              Vložte plovoucí anotační lištu do vlastního webu přes{' '}
+              <code className="font-mono text-xs text-slate-800">/embed.js</code> nebo si ji
+              přetáhněte jako bookmarklet do lišty záložek pro použití na jakékoli stránce.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={isCapturingTest}
-            onClick={handleRunIframeTest}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            {isCapturingTest ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Play className="w-4 h-4" />
-            )}
-            Vyzkoušet embed iframe naživo
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsTestingLive((prev) => !prev)}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Layers className="w-4 h-4 text-blue-600" />
+              {isTestingLive ? 'Skrýt plovoucí lištu' : 'Vyzkoušet plovoucí lištu'}
+            </button>
+            <button
+              type="button"
+              disabled={isCapturingTest}
+              onClick={handleRunIframeTest}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              {isCapturingTest ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Play className="w-4 h-4" />
+              )}
+              Vyzkoušet embed iframe
+            </button>
+          </div>
         </div>
 
         {/* Nastavení tlačítka + generované kódy */}
@@ -203,6 +273,41 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
           {/* Levý sloupec: konfigurace */}
           <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-5">
             <h2 className="text-sm font-bold text-slate-900">Nastavení spouštěcího tlačítka</h2>
+
+            <div>
+              <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                Co se spustí po kliknutí
+              </span>
+              <div className="space-y-1.5">
+                {LAUNCH_MODE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        launchMode: opt.value,
+                        showLiveButton: opt.value !== 'editor',
+                      }))
+                    }
+                    className={`w-full px-3 py-2 text-left rounded-lg border transition-colors cursor-pointer ${
+                      config.launchMode === opt.value
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="block text-xs font-semibold">{opt.label}</span>
+                    <span
+                      className={`block text-[11px] mt-0.5 ${
+                        config.launchMode === opt.value ? 'text-slate-300' : 'text-slate-500'
+                      }`}
+                    >
+                      {opt.hint}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
@@ -317,81 +422,53 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
               </div>
             </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <span className="text-xs font-medium text-slate-700">
-                  Výchozí zpoždění snímku
-                </span>
-                <span className="text-[11px] text-slate-500">
-                  Pro zachycení tooltipů
-                </span>
-              </div>
-              <div className="grid grid-cols-4 gap-1.5">
-                {CAPTURE_DELAY_OPTIONS.map((sec) => (
-                  <button
-                    key={sec}
-                    type="button"
-                    onClick={() => setConfig((prev) => ({ ...prev, captureDelay: sec }))}
-                    className={`px-2.5 py-2 text-xs font-mono tabular-nums font-medium rounded-lg border text-center transition-colors cursor-pointer ${
-                      config.captureDelay === sec
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {sec === 0 ? '0 s' : `${sec} s`}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 pt-1">
+            {config.launchMode !== 'live' && (
               <div>
-                <span className="block text-xs font-medium text-slate-700">
-                  Plovoucí tlačítko „Živá vrstva“
-                </span>
-                <span className="block text-[11px] text-slate-500">
-                  Anotace přímo nad stránkou bez výběru okna + výřez, Ctrl+C, JPG
-                </span>
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-xs font-medium text-slate-700">
+                    Výchozí zpoždění snímku
+                  </span>
+                  <span className="text-[11px] text-slate-500">Pro zachycení tooltipů</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {CAPTURE_DELAY_OPTIONS.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => setConfig((prev) => ({ ...prev, captureDelay: sec }))}
+                      className={`px-2.5 py-2 text-xs font-mono tabular-nums font-medium rounded-lg border text-center transition-colors cursor-pointer ${
+                        config.captureDelay === sec
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {sec === 0 ? '0 s' : `${sec} s`}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={config.showLiveButton}
-                onClick={() =>
-                  setConfig((prev) => ({ ...prev, showLiveButton: !prev.showLiveButton }))
-                }
-                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
-                  config.showLiveButton
-                    ? 'bg-blue-600 border-blue-600'
-                    : 'bg-slate-200 border-slate-300'
-                }`}
-              >
-                <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-                    config.showLiveButton ? 'translate-x-5' : 'translate-x-1'
-                  }`}
-                />
-              </button>
-            </div>
+            )}
 
             <div className="pt-3 border-t border-slate-100">
               <p className="text-xs font-medium text-slate-700 mb-2">Náhled tlačítka</p>
               <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-end min-h-[72px]">
                 <div className="inline-flex items-center gap-1.5 flex-wrap justify-end">
-                  <span
-                    title={`Přepínač zpoždění (${config.captureDelay} s)`}
-                    className={`inline-flex items-center gap-1 font-mono tabular-nums font-semibold bg-white text-slate-700 border border-slate-200 shadow-sm ${
-                      config.buttonSize === 'compact'
-                        ? 'h-9 px-2 text-[11px] rounded-[10px]'
-                        : config.buttonSize === 'medium'
-                        ? 'px-2 py-[5px] text-[11px] leading-[1.2] rounded-[6px]'
-                        : 'px-2.5 py-[10px] text-xs leading-[1.25] rounded-[10px]'
-                    }`}
-                  >
-                    <Clock className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
-                    {config.captureDelay > 0 && <span>{config.captureDelay}s</span>}
-                  </span>
-                  {config.showLiveButton && (
+                  {config.launchMode !== 'live' && (
+                    <span
+                      title={`Přepínač zpoždění (${config.captureDelay} s)`}
+                      className={`inline-flex items-center gap-1 font-mono tabular-nums font-semibold bg-white text-slate-700 border border-slate-200 shadow-sm ${
+                        config.buttonSize === 'compact'
+                          ? 'h-9 px-2 text-[11px] rounded-[10px]'
+                          : config.buttonSize === 'medium'
+                          ? 'px-2 py-[5px] text-[11px] leading-[1.2] rounded-[6px]'
+                          : 'px-2.5 py-[10px] text-xs leading-[1.25] rounded-[10px]'
+                      }`}
+                    >
+                      <Clock className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                      {config.captureDelay > 0 && <span>{config.captureDelay}s</span>}
+                    </span>
+                  )}
+                  {config.launchMode === 'both' && (
                     <span
                       title="Živá vrstva — anotace přímo na stránce"
                       className={`inline-flex items-center gap-1.5 font-semibold bg-white text-blue-700 border border-blue-500/45 shadow-sm ${activeSizeOption.previewClass}`}
@@ -401,8 +478,8 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
                     </span>
                   )}
                   <span
-                    title={config.buttonLabel || 'Výstřižek'}
-                    className={`inline-flex items-center font-semibold shadow-sm transition-all ${activeSizeOption.previewClass}`}
+                    title={config.buttonLabel || 'Anotovat stránku'}
+                    className={`inline-flex items-center gap-1.5 font-semibold shadow-sm transition-all ${activeSizeOption.previewClass}`}
                     style={{
                       backgroundColor: config.accentColor,
                       color: previewTextColor,
@@ -413,9 +490,13 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
                     }}
                   >
                     {config.buttonSize === 'compact' ? (
-                      <Scissors className="w-[18px] h-[18px]" aria-hidden="true" />
+                      config.launchMode === 'live' ? (
+                        <Layers className="w-[18px] h-[18px]" aria-hidden="true" />
+                      ) : (
+                        <Scissors className="w-[18px] h-[18px]" aria-hidden="true" />
+                      )
                     ) : (
-                      config.buttonLabel || 'Výstřižek'
+                      config.buttonLabel || 'Anotovat stránku'
                     )}
                   </span>
                 </div>
@@ -423,14 +504,14 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
             </div>
           </div>
 
-          {/* Pravý sloupec: hotové snippety */}
+          {/* Pravý sloupec: hotové snippety + Bookmarklet */}
           <div className="lg:col-span-7 space-y-5">
             {/* 1. Script tag */}
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold text-slate-900">
-                    1. Vložení jedním řádkem do HTML (doporučeno)
+                    1. Vložení jedním řádkem do vlastního webu (doporučeno)
                   </h3>
                   <p className="text-xs text-slate-500">
                     Vložte před uzavírací tag &lt;/body&gt; v cílové aplikaci.
@@ -454,12 +535,55 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
               </pre>
             </div>
 
-            {/* 2. Vlastní tlačítko */}
+            {/* 2. Bookmarklet pro cizí weby */}
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold text-slate-900">
-                    2. Spuštění z vlastního tlačítka v aplikaci
+                    2. Bookmarklet do záložek pro libovolný web
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Pro stránky, do kterých nemůžete vložit kód. Přetáhněte tlačítko do lišty záložek.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('bookmarklet', bookmarkletHref)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer whitespace-nowrap"
+                >
+                  {copiedId === 'bookmarklet' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {copiedId === 'bookmarklet' ? 'Zkopírováno' : 'Kopírovat URL'}
+                </button>
+              </div>
+              <div className="p-4 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <a
+                  href={bookmarkletHref}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    handleCopy('bookmarklet', bookmarkletHref);
+                  }}
+                  title="Přetáhněte myší do lišty záložek v prohlížeči"
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-grab active:cursor-grabbing whitespace-nowrap shrink-0 self-start"
+                >
+                  <Bookmark className="w-3.5 h-3.5 text-amber-400" />
+                  SnipMark · Živá lišta
+                </a>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Přetáhněte do lišty záložek nebo vytvořte novou záložku s URL kódem vpravo. Na cizích webech s přísným zabezpečením CSP může prohlížeč vložení skriptu blokovat — v takovém případě snímek vložte přímo do editoru přes <span className="font-mono text-[11px] font-semibold text-slate-800">Ctrl+V</span>.
+                </p>
+              </div>
+            </div>
+
+            {/* 3. Vlastní tlačítko */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-900">
+                    3. Spuštění z vlastního tlačítka v aplikaci
                   </h3>
                   <p className="text-xs text-slate-500">
                     Použijte kdykoliv s režimem „Vlastní tlačítko“ nebo jako doplněk do horní lišty.
@@ -483,15 +607,15 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
               </pre>
             </div>
 
-            {/* 3. Prompt pro vibe-coding */}
+            {/* 4. Prompt pro vibe-coding */}
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold text-slate-900">
-                    3. Hotový prompt pro vibe-coding nástroje
+                    4. Hotový prompt pro vibe-coding nástroje
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Zkopírujte a vložte do projektu, do kterého chcete anotační vrstvu přidat.
+                    Zkopírujte a vložte do projektu, do kterého chcete plovoucí anotační lištu přidat.
                   </p>
                 </div>
                 <button
@@ -510,20 +634,6 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
               <pre className="p-4 text-xs font-mono text-slate-800 bg-slate-50/70 overflow-x-auto whitespace-pre-wrap leading-relaxed">
                 <code>{vibePrompt}</code>
               </pre>
-              <p className="px-4 py-2.5 border-t border-slate-200 bg-white text-xs text-slate-600">
-                Tip: Pokud chcete tlačítko integrovat přímo do horního menu cílové aplikace místo
-                plovoucího tlačítka, zvolte vlevo{' '}
-                <span className="font-semibold text-slate-800">Vlastní tlačítko</span> nebo v
-                promptu přepište{' '}
-                <code className="font-mono text-[11px] text-slate-800">
-                  data-position=&quot;bottom-right&quot;
-                </code>{' '}
-                na{' '}
-                <code className="font-mono text-[11px] text-slate-800">
-                  data-position=&quot;custom&quot;
-                </code>
-                .
-              </p>
             </div>
 
             <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
@@ -542,6 +652,21 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
         </div>
       </div>
 
+      {/* Živý test plovoucí lišty nad touto stránkou */}
+      {isTestingLive && (
+        <LivePageOverlay
+          targetElementRef={containerRef}
+          onClose={() => setIsTestingLive(false)}
+          onSendToEditor={(dataUrl, _width, _height, shapes) => {
+            setIsTestingLive(false);
+            setIframeDataUrl(dataUrl);
+            setIframeShapes(shapes);
+            setIsTestingIframe(true);
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* Živý test izolovaného iframe overlaye */}
       {isTestingIframe && (
         <div className="fixed inset-0 z-50 bg-slate-900/75 flex flex-col">
@@ -554,6 +679,7 @@ export default function EmbedConfigurator({ onNotify }: EmbedConfiguratorProps) 
               onClick={() => {
                 setIsTestingIframe(false);
                 setIframeDataUrl(null);
+                setIframeShapes([]);
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 rounded-md cursor-pointer"
             >

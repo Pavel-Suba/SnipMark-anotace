@@ -98,8 +98,11 @@ export type CaptureDelaySeconds = 0 | 3 | 5 | 10;
 
 export const CAPTURE_DELAY_OPTIONS: CaptureDelaySeconds[] = [0, 3, 5, 10];
 
+export type EmbedLaunchMode = 'live' | 'editor' | 'both';
+
 export interface EmbedConfig {
   position: 'bottom-right' | 'bottom-left' | 'top-right' | 'custom';
+  launchMode: EmbedLaunchMode;
   buttonLabel: string;
   buttonSize: EmbedButtonSize;
   shortcut: string;
