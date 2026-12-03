@@ -24,6 +24,9 @@
       ? 'editor'
       : 'live';
 
+  var globalCfg =
+    window.SnipMarkConfig && typeof window.SnipMarkConfig === 'object' ? window.SnipMarkConfig : null;
+
   var config = {
     position: (scriptEl && scriptEl.getAttribute('data-position')) || 'bottom-right',
     launchMode: resolvedLaunchMode,
@@ -37,9 +40,17 @@
     accent: (scriptEl && scriptEl.getAttribute('data-accent')) || '#2563EB',
     captureMode: (scriptEl && scriptEl.getAttribute('data-capture')) || 'screen',
     delay: initialDelay,
+    saveEnabled:
+      (scriptEl ? scriptEl.getAttribute('data-save') === 'true' : false) ||
+      Boolean(globalCfg && globalCfg.save === true),
+    saveLabel:
+      (scriptEl && scriptEl.getAttribute('data-save-label')) ||
+      (globalCfg && typeof globalCfg.saveLabel === 'string' && globalCfg.saveLabel) ||
+      'Uložit do aplikace',
+    onSave: globalCfg && typeof globalCfg.onSave === 'function' ? globalCfg.onSave : null,
   };
 
-  if (config.bookmarklet && !scriptEl.getAttribute('data-position')) {
+  if (config.bookmarklet && scriptEl && !scriptEl.getAttribute('data-position')) {
     config.position = 'custom';
   }
 
@@ -56,6 +67,7 @@
   var pendingShapes = null;
   var modernScreenshotPromise = null;
   var liveState = null;
+  var pendingSaveRequests = {};
 
   var SCISSORS_SVG =
     '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -541,6 +553,110 @@
     pendingDataUrl = null;
     pendingShapes = null;
     document.body.style.overflow = '';
+  }
+
+  function handleHostSaveResult(detail) {
+    if (!detail || typeof detail !== 'object') return;
+    var reqId = detail.requestId;
+    if (!reqId || !pendingSaveRequests[reqId]) return;
+    var entry = pendingSaveRequests[reqId];
+    delete pendingSaveRequests[reqId];
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.resolve({
+      requestId: reqId,
+      ok: Boolean(detail.ok),
+      error: typeof detail.error === 'string' && detail.error ? detail.error : undefined,
+    });
+  }
+
+  window.addEventListener('snipmark:save-result', function (event) {
+    handleHostSaveResult(event && event.detail);
+  });
+
+  function dispatchHostSave(payload) {
+    var reqId =
+      (payload && typeof payload.requestId === 'string' && payload.requestId) ||
+      'snip_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+
+    var fullPayload = {
+      requestId: reqId,
+      imageDataUrl: payload.imageDataUrl,
+      mimeType: payload.mimeType || 'image/png',
+      width: payload.width || 0,
+      height: payload.height || 0,
+      pageUrl: window.location.href,
+      pageTitle: document.title || '',
+      note: typeof payload.note === 'string' ? payload.note.trim() : '',
+      capturedAt: payload.capturedAt || new Date().toISOString(),
+    };
+
+    return new Promise(function (resolve) {
+      var timer = setTimeout(function () {
+        if (pendingSaveRequests[reqId]) {
+          delete pendingSaveRequests[reqId];
+          resolve({
+            requestId: reqId,
+            ok: false,
+            error: 'Hostitelská aplikace neodpověděla včas (snipmark:save-result).',
+          });
+        }
+      }, 20000);
+
+      pendingSaveRequests[reqId] = { resolve: resolve, timer: timer };
+
+      try {
+        window.dispatchEvent(new CustomEvent('snipmark:save', { detail: fullPayload }));
+      } catch (e) {}
+
+      try {
+        window.postMessage(
+          {
+            type: 'snipmark:save',
+            requestId: fullPayload.requestId,
+            imageDataUrl: fullPayload.imageDataUrl,
+            mimeType: fullPayload.mimeType,
+            width: fullPayload.width,
+            height: fullPayload.height,
+            pageUrl: fullPayload.pageUrl,
+            pageTitle: fullPayload.pageTitle,
+            note: fullPayload.note,
+            capturedAt: fullPayload.capturedAt,
+          },
+          '*'
+        );
+      } catch (e) {}
+
+      if (typeof config.onSave === 'function') {
+        try {
+          Promise.resolve(config.onSave(fullPayload))
+            .then(function (res) {
+              if (!pendingSaveRequests[reqId]) return;
+              if (res && typeof res === 'object' && 'ok' in res) {
+                handleHostSaveResult({
+                  requestId: reqId,
+                  ok: Boolean(res.ok),
+                  error: typeof res.error === 'string' ? res.error : undefined,
+                });
+              } else if (typeof res === 'boolean') {
+                handleHostSaveResult({ requestId: reqId, ok: res });
+              }
+            })
+            .catch(function (err) {
+              handleHostSaveResult({
+                requestId: reqId,
+                ok: false,
+                error: err && err.message ? err.message : 'Uložení do aplikace selhalo.',
+              });
+            });
+        } catch (err) {
+          handleHostSaveResult({
+            requestId: reqId,
+            ok: false,
+            error: err && err.message ? err.message : 'Uložení do aplikace selhalo.',
+          });
+        }
+      }
+    });
   }
 
   function openOverlay(dataUrl, shapes) {
@@ -1731,7 +1847,13 @@
             jCtx.drawImage(fullCanvas, 0, 0);
           }
 
-          if (mimeType === 'dataurl/jpeg' || mimeType === 'dataurl/png') {
+          if (
+            mimeType === 'dataurl/jpeg' ||
+            mimeType === 'dataurl/png' ||
+            mimeType === 'dataurl/png-with-size'
+          ) {
+            var outW = outCanvas.width;
+            var outH = outCanvas.height;
             var outUrl =
               mimeType === 'dataurl/jpeg'
                 ? outCanvas.toDataURL('image/jpeg', 0.92)
@@ -1739,7 +1861,11 @@
             cleanCanvas.width = 0;
             fullCanvas.width = 0;
             if (outCanvas !== fullCanvas) outCanvas.width = 0;
-            resolve(outUrl);
+            if (mimeType === 'dataurl/png-with-size') {
+              resolve({ dataUrl: outUrl, width: outW, height: outH });
+            } else {
+              resolve(outUrl);
+            }
             return;
           }
 
@@ -1937,9 +2063,173 @@
     };
   }
 
+  function syncLiveHostSaveUI() {
+    if (!liveState) return;
+    var enabled = Boolean(config.saveEnabled);
+    var label = config.saveLabel || 'Uložit do aplikace';
+    if (liveState.hostSaveBtn) {
+      liveState.hostSaveBtn.style.display = enabled ? 'inline-flex' : 'none';
+      liveState.hostSaveBtn.title = label + ' — uloží snímek i s odkazem na stránku';
+      if (liveState.hostSaveBtnLabel) {
+        liveState.hostSaveBtnLabel.textContent = liveState.isSavingToHost ? 'Ukládám…' : label;
+      }
+    }
+    if (liveState.editorBtn) {
+      if (enabled) {
+        liveState.editorBtn.style.background = '#1e293b';
+        liveState.editorBtn.style.border = '1px solid #334155';
+      } else {
+        liveState.editorBtn.style.background = '#2563eb';
+        liveState.editorBtn.style.border = 'none';
+      }
+    }
+    if (!enabled && liveState.savePopoverOpen) {
+      closeLiveSavePopover();
+    }
+  }
+
+  function closeLiveSavePopover() {
+    if (!liveState) return;
+    liveState.savePopoverOpen = false;
+    if (liveState.savePopoverEl) {
+      liveState.savePopoverEl.style.display = 'none';
+    }
+    if (liveState.savePopoverErrorEl) {
+      liveState.savePopoverErrorEl.style.display = 'none';
+      liveState.savePopoverErrorEl.textContent = '';
+    }
+  }
+
+  function positionLiveSavePopover() {
+    if (!liveState || !liveState.savePopoverEl || !liveState.hostSaveBtn) return;
+    var pop = liveState.savePopoverEl;
+    var btnRect = liveState.hostSaveBtn.getBoundingClientRect();
+    var popW = 310;
+    var popH = pop.offsetHeight || 190;
+    var left = Math.max(8, Math.min(window.innerWidth - popW - 8, btnRect.right - popW));
+    var spaceBelow = window.innerHeight - btnRect.bottom - 12;
+    var top =
+      spaceBelow >= popH || btnRect.top < popH + 16
+        ? Math.min(window.innerHeight - popH - 8, btnRect.bottom + 8)
+        : Math.max(8, btnRect.top - popH - 8);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+  }
+
+  function openLiveSavePopover() {
+    if (!liveState || !liveState.savePopoverEl) return;
+    closeLiveTextEditor(true);
+    if (!liveState.saveDraftNote) {
+      var collectedNotes = [];
+      for (var i = 0; i < liveState.shapes.length; i++) {
+        var sh = liveState.shapes[i];
+        if (sh.type === 'textbox') {
+          var t = getTextBoxText(sh).trim();
+          if (t) collectedNotes.push(t);
+        } else if (sh.type === 'pin' && sh.noteText && sh.noteText.trim()) {
+          collectedNotes.push((sh.pinNumber || 1) + '. ' + sh.noteText.trim());
+        }
+      }
+      if (collectedNotes.length > 0 && liveState.saveNoteInput && !liveState.saveNoteInput.value.trim()) {
+        liveState.saveNoteInput.value = collectedNotes.join('\n');
+      }
+    }
+    liveState.savePopoverOpen = true;
+    if (liveState.savePopoverErrorEl) {
+      liveState.savePopoverErrorEl.style.display = 'none';
+      liveState.savePopoverErrorEl.textContent = '';
+    }
+    liveState.savePopoverEl.style.display = 'block';
+    positionLiveSavePopover();
+    if (liveState.saveNoteInput) {
+      setTimeout(function () {
+        if (liveState && liveState.saveNoteInput) {
+          liveState.saveNoteInput.focus();
+          liveState.saveNoteInput.setSelectionRange(
+            liveState.saveNoteInput.value.length,
+            liveState.saveNoteInput.value.length
+          );
+        }
+      }, 20);
+    }
+  }
+
+  function submitLiveHostSave() {
+    if (!liveState || liveState.isExporting || liveState.isSavingToHost) return;
+    closeLiveTextEditor(true);
+    var noteVal = liveState.saveNoteInput ? liveState.saveNoteInput.value.trim() : '';
+    liveState.saveDraftNote = noteVal;
+    liveState.isSavingToHost = true;
+    liveState.isExporting = true;
+    if (liveState.savePopoverErrorEl) {
+      liveState.savePopoverErrorEl.style.display = 'none';
+      liveState.savePopoverErrorEl.textContent = '';
+    }
+    if (liveState.saveSubmitBtn) {
+      liveState.saveSubmitBtn.disabled = true;
+      liveState.saveSubmitBtn.textContent = 'Ukládám…';
+    }
+    if (liveState.hostSaveBtn) {
+      liveState.hostSaveBtn.disabled = true;
+    }
+    syncLiveHostSaveUI();
+
+    renderBakedLiveExport('dataurl/png-with-size')
+      .then(function (result) {
+        return dispatchHostSave({
+          imageDataUrl: result.dataUrl,
+          mimeType: 'image/png',
+          width: result.width,
+          height: result.height,
+          note: noteVal,
+          capturedAt: new Date().toISOString(),
+        });
+      })
+      .then(function (ack) {
+        if (!liveState) return;
+        if (ack && ack.ok) {
+          liveState.saveDraftNote = '';
+          if (liveState.saveNoteInput) liveState.saveNoteInput.value = '';
+          closeLiveSavePopover();
+          showLiveToast('Uloženo do aplikace.', false);
+        } else {
+          var errMsg = (ack && ack.error) || 'Uložení do aplikace se nezdařilo.';
+          if (liveState.savePopoverErrorEl) {
+            liveState.savePopoverErrorEl.textContent = errMsg;
+            liveState.savePopoverErrorEl.style.display = 'block';
+          }
+          positionLiveSavePopover();
+          showLiveToast(errMsg, true);
+        }
+      })
+      .catch(function () {
+        if (!liveState) return;
+        var errMsg = 'Nepodařilo se připravit snímek pro uložení.';
+        if (liveState.savePopoverErrorEl) {
+          liveState.savePopoverErrorEl.textContent = errMsg;
+          liveState.savePopoverErrorEl.style.display = 'block';
+        }
+        showLiveToast(errMsg, true);
+      })
+      .finally(function () {
+        if (!liveState) return;
+        liveState.isSavingToHost = false;
+        liveState.isExporting = false;
+        if (liveState.saveSubmitBtn) {
+          liveState.saveSubmitBtn.disabled = false;
+          liveState.saveSubmitBtn.textContent = 'Odeslat';
+        }
+        if (liveState.hostSaveBtn) {
+          liveState.hostSaveBtn.disabled = false;
+        }
+        syncLiveHostSaveUI();
+      });
+  }
+
   function closeLiveOverlay() {
     if (!liveState) return;
     closeLiveTextEditor(false);
+    closeLiveSavePopover();
     if (liveState.toastTimer) clearTimeout(liveState.toastTimer);
     if (liveState.resizeHandler) {
       window.removeEventListener('resize', liveState.resizeHandler);
@@ -2157,6 +2447,29 @@
     });
     toolbar.appendChild(editorBtn);
 
+    var hostSaveBtn = document.createElement('button');
+    hostSaveBtn.type = 'button';
+    hostSaveBtn.title = (config.saveLabel || 'Uložit do aplikace') + ' — uloží snímek i s odkazem na stránku';
+    hostSaveBtn.style.cssText =
+      'display:' +
+      (config.saveEnabled ? 'inline-flex' : 'none') +
+      ';align-items:center;gap:6px;padding:6px 12px;border-radius:8px;border:none;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;';
+    hostSaveBtn.innerHTML =
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>';
+    var hostSaveBtnLabel = document.createElement('span');
+    hostSaveBtnLabel.textContent = config.saveLabel || 'Uložit do aplikace';
+    hostSaveBtn.appendChild(hostSaveBtnLabel);
+    hostSaveBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (!liveState) return;
+      if (liveState.savePopoverOpen) {
+        closeLiveSavePopover();
+      } else {
+        openLiveSavePopover();
+      }
+    });
+    toolbar.appendChild(hostSaveBtn);
+
     var closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.title = 'Ukončit živou vrstvu (Esc)';
@@ -2167,6 +2480,82 @@
     toolbar.appendChild(closeBtn);
 
     root.appendChild(toolbar);
+
+    var savePopoverEl = document.createElement('div');
+    savePopoverEl.setAttribute('data-snipmark-ignore', 'true');
+    savePopoverEl.style.cssText =
+      'position:fixed;display:none;width:310px;max-width:calc(100vw - 16px);z-index:2147483647;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px;box-shadow:0 16px 36px rgba(15,23,42,0.45);box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif;';
+    savePopoverEl.addEventListener('pointerdown', function (e) {
+      e.stopPropagation();
+    });
+    savePopoverEl.addEventListener('keydown', function (e) {
+      e.stopPropagation();
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submitLiveHostSave();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if (!liveState || !liveState.isSavingToHost) {
+          closeLiveSavePopover();
+        }
+      }
+    });
+
+    var popTitle = document.createElement('div');
+    popTitle.textContent = 'Poznámka ke snímku';
+    popTitle.style.cssText = 'font-size:12px;font-weight:600;color:#f8fafc;margin-bottom:6px;';
+    savePopoverEl.appendChild(popTitle);
+
+    var saveNoteInput = document.createElement('textarea');
+    saveNoteInput.rows = 3;
+    saveNoteInput.maxLength = 2000;
+    saveNoteInput.placeholder = 'Volitelně popište, čeho se snímek týká…';
+    saveNoteInput.style.cssText =
+      'width:100%;box-sizing:border-box;resize:vertical;min-height:64px;max-height:150px;padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-family:inherit;font-size:12px;line-height:1.45;outline:none;';
+    saveNoteInput.addEventListener('input', function () {
+      if (liveState) liveState.saveDraftNote = saveNoteInput.value;
+    });
+    savePopoverEl.appendChild(saveNoteInput);
+
+    var savePopoverErrorEl = document.createElement('div');
+    savePopoverErrorEl.style.cssText =
+      'display:none;margin-top:8px;padding:6px 8px;border-radius:6px;background:rgba(127,29,29,0.55);border:1px solid rgba(248,113,113,0.45);color:#fecaca;font-size:11px;line-height:1.35;';
+    savePopoverEl.appendChild(savePopoverErrorEl);
+
+    var popFooter = document.createElement('div');
+    popFooter.style.cssText =
+      'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;';
+
+    var popHint = document.createElement('span');
+    popHint.textContent = 'Ctrl+Enter uloží';
+    popHint.style.cssText = 'font-size:11px;color:#94a3b8;';
+    popFooter.appendChild(popHint);
+
+    var popBtns = document.createElement('div');
+    popBtns.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+
+    var saveCancelBtn = document.createElement('button');
+    saveCancelBtn.type = 'button';
+    saveCancelBtn.textContent = 'Zrušit';
+    saveCancelBtn.style.cssText =
+      'padding:6px 10px;border-radius:7px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:12px;font-weight:500;cursor:pointer;';
+    saveCancelBtn.addEventListener('click', function () {
+      if (liveState && liveState.isSavingToHost) return;
+      closeLiveSavePopover();
+    });
+    popBtns.appendChild(saveCancelBtn);
+
+    var saveSubmitBtn = document.createElement('button');
+    saveSubmitBtn.type = 'button';
+    saveSubmitBtn.textContent = 'Odeslat';
+    saveSubmitBtn.style.cssText =
+      'padding:6px 12px;border-radius:7px;border:none;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;';
+    saveSubmitBtn.addEventListener('click', submitLiveHostSave);
+    popBtns.appendChild(saveSubmitBtn);
+
+    popFooter.appendChild(popBtns);
+    savePopoverEl.appendChild(popFooter);
+    root.appendChild(savePopoverEl);
 
     var toastEl = document.createElement('div');
     toastEl.setAttribute('data-snipmark-ignore', 'true');
@@ -2188,6 +2577,16 @@
       toolbarCustomPos: null,
       saveFormat: 'image/png',
       clearCropBtn: clearCropBtn,
+      editorBtn: editorBtn,
+      hostSaveBtn: hostSaveBtn,
+      hostSaveBtnLabel: hostSaveBtnLabel,
+      savePopoverEl: savePopoverEl,
+      savePopoverOpen: false,
+      saveNoteInput: saveNoteInput,
+      savePopoverErrorEl: savePopoverErrorEl,
+      saveSubmitBtn: saveSubmitBtn,
+      saveDraftNote: '',
+      isSavingToHost: false,
       toastEl: toastEl,
       toastTimer: null,
       activeTool: 'textbox',
@@ -2215,9 +2614,13 @@
           toolbar.style.top = clamped.y + 'px';
           liveState.toolbarCustomPos = clamped;
         }
+        if (liveState && liveState.savePopoverOpen) {
+          positionLiveSavePopover();
+        }
         renderLiveOverlayScene();
       },
     };
+    syncLiveHostSaveUI();
 
     window.addEventListener('resize', liveState.resizeHandler);
 
@@ -2605,9 +3008,18 @@
   }
 
   window.addEventListener('message', function (event) {
-    if (!overlayIframe || event.source !== overlayIframe.contentWindow) return;
     var msg = event.data;
     if (!msg || typeof msg !== 'object') return;
+
+    if (
+      (msg.type === 'snipmark:save-result' || msg.type === 'SNIPMARK_SAVE_RESULT') &&
+      event.source === window
+    ) {
+      handleHostSaveResult(msg);
+      return;
+    }
+
+    if (!overlayIframe || event.source !== overlayIframe.contentWindow) return;
 
     if (msg.type === 'SNIPMARK_READY' && pendingDataUrl) {
       overlayIframe.contentWindow.postMessage(
@@ -2616,6 +3028,10 @@
           dataUrl: pendingDataUrl,
           title: document.title || 'Výstřižek stránky',
           shapes: pendingShapes || [],
+          saveEnabled: Boolean(config.saveEnabled),
+          saveLabel: config.saveLabel || 'Uložit do aplikace',
+          pageUrl: window.location.href,
+          pageTitle: document.title || '',
         },
         '*'
       );
@@ -2634,6 +3050,28 @@
         .catch(function () {});
     } else if (msg.type === 'ANNOTATION_SAVED') {
       window.dispatchEvent(new CustomEvent('snipmark:saved', { detail: msg }));
+    } else if (msg.type === 'SNIPMARK_SAVE_REQUEST') {
+      dispatchHostSave({
+        requestId: msg.requestId,
+        imageDataUrl: msg.imageDataUrl,
+        mimeType: msg.mimeType || 'image/png',
+        width: msg.width,
+        height: msg.height,
+        note: msg.note,
+        capturedAt: msg.capturedAt,
+      }).then(function (ack) {
+        if (overlayIframe && overlayIframe.contentWindow) {
+          overlayIframe.contentWindow.postMessage(
+            {
+              type: 'SNIPMARK_SAVE_RESULT',
+              requestId: msg.requestId || ack.requestId,
+              ok: Boolean(ack.ok),
+              error: ack.error,
+            },
+            '*'
+          );
+        }
+      });
     }
   });
 
@@ -2923,6 +3361,31 @@
         renderTriggerButtonState(null);
       }
     },
+    setSaveConfig: function (nextCfg) {
+      if (!nextCfg || typeof nextCfg !== 'object') return;
+      if (typeof nextCfg.save === 'boolean') {
+        config.saveEnabled = nextCfg.save;
+      } else if (typeof nextCfg.saveEnabled === 'boolean') {
+        config.saveEnabled = nextCfg.saveEnabled;
+      }
+      if (typeof nextCfg.saveLabel === 'string' && nextCfg.saveLabel.trim()) {
+        config.saveLabel = nextCfg.saveLabel.trim();
+      }
+      if (typeof nextCfg.onSave === 'function' || nextCfg.onSave === null) {
+        config.onSave = nextCfg.onSave;
+      }
+      syncLiveHostSaveUI();
+      if (overlayIframe && overlayIframe.contentWindow) {
+        overlayIframe.contentWindow.postMessage(
+          {
+            type: 'SAVE_CONFIG_UPDATED',
+            saveEnabled: Boolean(config.saveEnabled),
+            saveLabel: config.saveLabel || 'Uložit do aplikace',
+          },
+          '*'
+        );
+      }
+    },
     cancel: function () {
       if (activeCancelFn) activeCancelFn();
     },
@@ -2984,7 +3447,9 @@
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (liveState.editingTextId) {
+        if (liveState.savePopoverOpen) {
+          if (!liveState.isSavingToHost) closeLiveSavePopover();
+        } else if (liveState.editingTextId) {
           closeLiveTextEditor(true);
         } else if (liveState.cropRect && liveState.activeTool === 'crop') {
           liveState.cropRect = null;

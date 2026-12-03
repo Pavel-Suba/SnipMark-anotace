@@ -14,6 +14,7 @@ import {
   Highlighter,
   History,
   Layers,
+  Loader2,
   MapPin,
   Maximize2,
   Minus,
@@ -23,6 +24,7 @@ import {
   Plus,
   Redo2,
   Save,
+  Send,
   Square,
   Trash2,
   Undo2,
@@ -38,6 +40,7 @@ import {
   CaptureDelaySeconds,
   CropRect,
   ExportFormat,
+  HostSaveResult,
   SavedSnip,
   TextBoxImageBlock,
 } from '../types';
@@ -88,6 +91,14 @@ interface AnnotationEditorProps {
   onDeleteSnip: (id: string) => void;
   isEmbedMode?: boolean;
   onCloseEmbed?: () => void;
+  hostSaveEnabled?: boolean;
+  hostSaveLabel?: string;
+  onHostSave?: (payload: {
+    imageDataUrl: string;
+    width: number;
+    height: number;
+    note: string;
+  }) => Promise<HostSaveResult>;
 }
 
 const PALETTE = [
@@ -169,6 +180,9 @@ export default function AnnotationEditor({
   onDeleteSnip,
   isEmbedMode = false,
   onCloseEmbed,
+  hostSaveEnabled = false,
+  hostSaveLabel = 'Uložit do aplikace',
+  onHostSave,
 }: AnnotationEditorProps) {
   const [activeTool, setActiveTool] = useState<AnnotationTool>('textbox');
   const [activeColor, setActiveColor] = useState<string>('#ef4444');
@@ -197,6 +211,13 @@ export default function AnnotationEditor({
   const [zoom, setZoom] = useState<number>(1);
   const [inspectorTab, setInspectorTab] = useState<'layers' | 'history'>('layers');
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+
+  const [hostSavePopoverOpen, setHostSavePopoverOpen] = useState<boolean>(false);
+  const [hostSaveNote, setHostSaveNote] = useState<string>('');
+  const [hostSavePending, setHostSavePending] = useState<boolean>(false);
+  const [hostSaveError, setHostSaveError] = useState<string | null>(null);
+  const hostSaveWrapRef = useRef<HTMLDivElement | null>(null);
+  const hostSaveTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Undo / Redo historie tvarů
   const [historyPast, setHistoryPast] = useState<AnnotationShape[][]>([]);
@@ -493,6 +514,10 @@ export default function AnnotationEditor({
       }
 
       if (e.key === 'Escape') {
+        if (hostSavePopoverOpen) {
+          if (!hostSavePending) setHostSavePopoverOpen(false);
+          return;
+        }
         setContextMenuState(null);
         setCropModalShapeId(null);
         setSelectedShapeId(null);
@@ -1148,6 +1173,69 @@ export default function AnnotationEditor({
     }
   };
 
+  const handleOpenHostSavePopover = () => {
+    if (hostSavePopoverOpen) {
+      if (!hostSavePending) setHostSavePopoverOpen(false);
+      return;
+    }
+    setHostSaveError(null);
+    if (!hostSaveNote.trim()) {
+      const collected: string[] = [];
+      for (const sh of shapes) {
+        if (sh.type === 'textbox') {
+          const txt = getTextBoxPlainText(getTextBoxBlocks(sh)).trim();
+          if (txt) collected.push(txt);
+        } else if (sh.type === 'pin' && sh.noteText?.trim()) {
+          collected.push(`${sh.pinNumber ?? 1}. ${sh.noteText.trim()}`);
+        }
+      }
+      if (collected.length > 0) {
+        setHostSaveNote(collected.join('\n'));
+      }
+    }
+    setHostSavePopoverOpen(true);
+    setTimeout(() => {
+      hostSaveTextareaRef.current?.focus();
+    }, 20);
+  };
+
+  const handleSubmitHostSave = async () => {
+    if (!onHostSave || hostSavePending) return;
+    const img = sourceImgRef.current;
+    if (!img) return;
+    setEditingTextBoxId(null);
+    setHostSavePending(true);
+    setHostSaveError(null);
+    try {
+      const imageDataUrl = exportAnnotatedCanvas(img, shapes, cropRect, 'image/png');
+      const dims = await getImageDimensions(imageDataUrl).catch(() => ({
+        width: imageWidth,
+        height: imageHeight,
+      }));
+      const result = await onHostSave({
+        imageDataUrl,
+        width: dims.width,
+        height: dims.height,
+        note: hostSaveNote.trim(),
+      });
+      if (result.ok) {
+        setHostSaveNote('');
+        setHostSavePopoverOpen(false);
+        onNotify('Uloženo do aplikace.', 'success');
+      } else {
+        const msg = result.error || 'Uložení do aplikace se nezdařilo.';
+        setHostSaveError(msg);
+        onNotify(msg, 'error');
+      }
+    } catch {
+      const msg = 'Nepodařilo se připravit snímek pro uložení.';
+      setHostSaveError(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setHostSavePending(false);
+    }
+  };
+
   const handleFileImport = async (file: File) => {
     if (!file.type.startsWith('image/')) {
       onNotify('Vyberte prosím obrázek (PNG, JPG nebo WebP).', 'error');
@@ -1689,6 +1777,92 @@ export default function AnnotationEditor({
               <Save className="w-3.5 h-3.5" />
               Uložit
             </button>
+          )}
+
+          {isEmbedMode && hostSaveEnabled && onHostSave && (
+            <div ref={hostSaveWrapRef} className="relative">
+              <button
+                type="button"
+                disabled={hostSavePending}
+                onClick={handleOpenHostSavePopover}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {hostSavePending ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                {hostSavePending ? 'Ukládám…' : hostSaveLabel || 'Uložit do aplikace'}
+              </button>
+
+              {hostSavePopoverOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Poznámka ke snímku"
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      handleSubmitHostSave();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      if (!hostSavePending) setHostSavePopoverOpen(false);
+                    }
+                  }}
+                  className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-24px)] bg-white border border-slate-200 rounded-xl shadow-lg p-3.5 z-50 text-slate-900"
+                >
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-xs font-semibold text-slate-900">
+                      Poznámka ke snímku
+                    </span>
+                    <span className="text-[11px] text-slate-500">Volitelné</span>
+                  </div>
+
+                  <textarea
+                    ref={hostSaveTextareaRef}
+                    rows={3}
+                    maxLength={2000}
+                    value={hostSaveNote}
+                    onChange={(e) => setHostSaveNote(e.target.value)}
+                    placeholder="Popište, čeho se pořízený snímek týká…"
+                    className="w-full px-2.5 py-2 text-xs leading-relaxed bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none resize-y min-h-[68px] max-h-40"
+                  />
+
+                  {hostSaveError && (
+                    <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700 leading-snug">
+                      {hostSaveError}
+                    </div>
+                  )}
+
+                  <div className="mt-2.5 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">Ctrl+Enter uloží</span>
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={hostSavePending}
+                        onClick={() => setHostSavePopoverOpen(false)}
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50"
+                      >
+                        Zrušit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={hostSavePending}
+                        onClick={handleSubmitHostSave}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer disabled:opacity-60"
+                      >
+                        {hostSavePending ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Send className="w-3.5 h-3.5" />
+                        )}
+                        {hostSavePending ? 'Ukládám…' : 'Odeslat'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {isEmbedMode && onCloseEmbed && (

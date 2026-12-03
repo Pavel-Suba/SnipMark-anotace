@@ -5,6 +5,7 @@ import {
   AppTab,
   CAPTURE_DELAY_OPTIONS,
   CaptureDelaySeconds,
+  HostSaveResult,
   SavedSnip,
 } from './types';
 import { createStarterPreviewDataUrl } from './services/annotationRenderer';
@@ -51,6 +52,25 @@ export default function App() {
   const captureAbortRef = useRef<AbortController | null>(null);
   const delayMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const [hostSaveEnabled, setHostSaveEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    const saveParam = params.get('save');
+    return saveParam === 'true' || saveParam === '1';
+  });
+  const [hostSaveLabel, setHostSaveLabel] = useState<string>(() => {
+    if (typeof window === 'undefined') return 'Uložit do aplikace';
+    const params = new URLSearchParams(window.location.search);
+    return params.get('saveLabel') || 'Uložit do aplikace';
+  });
+  const [hostPageContext, setHostPageContext] = useState<{ pageUrl: string; pageTitle: string }>({
+    pageUrl: '',
+    pageTitle: '',
+  });
+  const pendingHostSavesRef = useRef<
+    Map<string, { resolve: (res: HostSaveResult) => void; timer: ReturnType<typeof setTimeout> }>
+  >(new Map());
+
   const notify = useCallback(
     (message: string, tone: 'neutral' | 'success' | 'error' = 'neutral') => {
       const id = Date.now();
@@ -76,6 +96,22 @@ export default function App() {
   useEffect(() => {
     if (!isEmbedMode) return;
 
+    const settleSaveResult = (detail: unknown) => {
+      if (!detail || typeof detail !== 'object') return;
+      const d = detail as { requestId?: unknown; ok?: unknown; error?: unknown };
+      const reqId = typeof d.requestId === 'string' ? d.requestId : '';
+      if (!reqId) return;
+      const pending = pendingHostSavesRef.current.get(reqId);
+      if (!pending) return;
+      pendingHostSavesRef.current.delete(reqId);
+      clearTimeout(pending.timer);
+      pending.resolve({
+        requestId: reqId,
+        ok: Boolean(d.ok),
+        error: typeof d.error === 'string' && d.error ? d.error : undefined,
+      });
+    };
+
     const handleMessage = async (event: MessageEvent) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
@@ -87,17 +123,48 @@ export default function App() {
           setImageHeight(dims.height);
           setSnipTitle(typeof msg.title === 'string' ? msg.title : 'Výstřižek aplikace');
           setShapes(Array.isArray(msg.shapes) ? msg.shapes : []);
+          if (typeof msg.saveEnabled === 'boolean') {
+            setHostSaveEnabled(msg.saveEnabled);
+          }
+          if (typeof msg.saveLabel === 'string' && msg.saveLabel.trim()) {
+            setHostSaveLabel(msg.saveLabel.trim());
+          }
+          if (typeof msg.pageUrl === 'string' || typeof msg.pageTitle === 'string') {
+            setHostPageContext({
+              pageUrl: typeof msg.pageUrl === 'string' ? msg.pageUrl : '',
+              pageTitle: typeof msg.pageTitle === 'string' ? msg.pageTitle : '',
+            });
+          }
         } catch {
           notify('Nepodařilo se načíst snímek z nadřazené aplikace.', 'error');
         }
+      } else if (msg.type === 'SAVE_CONFIG_UPDATED') {
+        if (typeof msg.saveEnabled === 'boolean') {
+          setHostSaveEnabled(msg.saveEnabled);
+        }
+        if (typeof msg.saveLabel === 'string' && msg.saveLabel.trim()) {
+          setHostSaveLabel(msg.saveLabel.trim());
+        }
+      } else if (msg.type === 'SNIPMARK_SAVE_RESULT' || msg.type === 'snipmark:save-result') {
+        settleSaveResult(msg);
       }
     };
 
+    const handleCustomResult = (event: Event) => {
+      settleSaveResult((event as CustomEvent).detail);
+    };
+
     window.addEventListener('message', handleMessage);
+    window.addEventListener('snipmark:save-result', handleCustomResult);
     if (window.parent !== window) {
       window.parent.postMessage({ type: 'SNIPMARK_READY' }, '*');
     }
-    return () => window.removeEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      window.removeEventListener('snipmark:save-result', handleCustomResult);
+      pendingHostSavesRef.current.forEach((entry) => clearTimeout(entry.timer));
+      pendingHostSavesRef.current.clear();
+    };
   }, [isEmbedMode, notify]);
 
   // Synchronizace historie do localStorage
@@ -235,6 +302,54 @@ export default function App() {
     }
   }, []);
 
+  const handleHostSaveFromEmbed = useCallback(
+    (payload: { imageDataUrl: string; width: number; height: number; note: string }) => {
+      const requestId = `snip_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const capturedAt = new Date().toISOString();
+
+      return new Promise<HostSaveResult>((resolve) => {
+        if (window.parent === window) {
+          resolve({
+            requestId,
+            ok: false,
+            error: 'Editor není vložen v nadřazené aplikaci.',
+          });
+          return;
+        }
+
+        const timer = setTimeout(() => {
+          if (pendingHostSavesRef.current.has(requestId)) {
+            pendingHostSavesRef.current.delete(requestId);
+            resolve({
+              requestId,
+              ok: false,
+              error: 'Hostitelská aplikace neodpověděla včas (snipmark:save-result).',
+            });
+          }
+        }, 20000);
+
+        pendingHostSavesRef.current.set(requestId, { resolve, timer });
+
+        window.parent.postMessage(
+          {
+            type: 'SNIPMARK_SAVE_REQUEST',
+            requestId,
+            imageDataUrl: payload.imageDataUrl,
+            mimeType: 'image/png',
+            width: payload.width,
+            height: payload.height,
+            pageUrl: hostPageContext.pageUrl || document.referrer || window.location.href,
+            pageTitle: hostPageContext.pageTitle || snipTitle,
+            note: payload.note,
+            capturedAt,
+          },
+          '*'
+        );
+      });
+    },
+    [hostPageContext.pageTitle, hostPageContext.pageUrl, snipTitle]
+  );
+
   if (isEmbedMode) {
     return (
       <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50">
@@ -258,6 +373,9 @@ export default function App() {
             onDeleteSnip={handleDeleteSnip}
             isEmbedMode
             onCloseEmbed={handleCloseEmbed}
+            hostSaveEnabled={hostSaveEnabled}
+            hostSaveLabel={hostSaveLabel}
+            onHostSave={handleHostSaveFromEmbed}
           />
         ) : (
           <div className="flex-1 flex items-center justify-center p-6">

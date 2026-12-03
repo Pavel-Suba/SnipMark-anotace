@@ -109,4 +109,24 @@ export interface EmbedConfig {
   accentColor: string;
   captureDelay: CaptureDelaySeconds;
   showLiveButton: boolean;
+  saveEnabled: boolean;
+  saveLabel: string;
+}
+
+export interface HostSavePayload {
+  requestId: string;
+  imageDataUrl: string;
+  mimeType: 'image/png';
+  width: number;
+  height: number;
+  pageUrl: string;
+  pageTitle: string;
+  note: string;
+  capturedAt: string;
+}
+
+export interface HostSaveResult {
+  requestId: string;
+  ok: boolean;
+  error?: string;
 }

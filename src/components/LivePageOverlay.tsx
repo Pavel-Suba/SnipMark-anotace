@@ -15,22 +15,32 @@ import {
   MousePointer2,
   Pencil,
   Plus,
+  Save,
+  Send,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
-import { AnnotationShape, AnnotationTool, CropRect, ExportFormat } from '../types';
+import {
+  AnnotationShape,
+  AnnotationTool,
+  CropRect,
+  ExportFormat,
+  HostSaveResult,
+} from '../types';
 import {
   drawAnnotationShapesOnContext,
   exportAnnotatedCanvas,
   findShapeAtPoint,
   getShapeBoundingBox,
   getTextBoxBlocks,
+  getTextBoxPlainText,
 } from '../services/annotationRenderer';
 import {
   captureDomElement,
   copyDataUrlToClipboard,
   downloadDataUrl,
+  getImageDimensions,
 } from '../services/captureService';
 import {
   estimateTextHeight,
@@ -50,6 +60,14 @@ interface LivePageOverlayProps {
     shapes: AnnotationShape[]
   ) => void;
   onNotify: (message: string, tone?: 'neutral' | 'success' | 'error') => void;
+  hostSaveEnabled?: boolean;
+  hostSaveLabel?: string;
+  onHostSave?: (payload: {
+    imageDataUrl: string;
+    width: number;
+    height: number;
+    note: string;
+  }) => Promise<HostSaveResult>;
 }
 
 const LIVE_TOOLS: { id: AnnotationTool; label: string; icon: React.ReactNode }[] = [
@@ -90,6 +108,9 @@ export default function LivePageOverlay({
   onClose,
   onSendToEditor,
   onNotify,
+  hostSaveEnabled = false,
+  hostSaveLabel = 'Uložit do aplikace',
+  onHostSave,
 }: LivePageOverlayProps) {
   const [activeTool, setActiveTool] = useState<AnnotationTool>('textbox');
   const [activeColor, setActiveColor] = useState<string>('#ef4444');
@@ -102,6 +123,10 @@ export default function LivePageOverlay({
   const [editingTextBoxId, setEditingTextBoxId] = useState<string | null>(null);
   const [saveFormat, setSaveFormat] = useState<ExportFormat>('image/png');
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [hostSavePopoverOpen, setHostSavePopoverOpen] = useState<boolean>(false);
+  const [hostSaveNote, setHostSaveNote] = useState<string>('');
+  const [hostSavePending, setHostSavePending] = useState<boolean>(false);
+  const [hostSaveError, setHostSaveError] = useState<string | null>(null);
   const [layerSize, setLayerSize] = useState<{ width: number; height: number }>({
     width: 960,
     height: 600,
@@ -113,6 +138,7 @@ export default function LivePageOverlay({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const hostSaveTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const origShapeRef = useRef<AnnotationShape | null>(null);
   const origCropRef = useRef<CropRect | null>(null);
@@ -240,11 +266,15 @@ export default function LivePageOverlay({
   }, [shapes, draftShape, cropRect, draftCrop, selectedShapeId, layerSize]);
 
   const bakeAndExport = useCallback(
-    async (mode: 'editor' | 'save' | 'copy') => {
+    async (mode: 'editor' | 'save' | 'copy' | 'host-save', noteOverride?: string) => {
       const el = targetElementRef.current;
       if (!el || isExporting) return;
       setEditingTextBoxId(null);
       setIsExporting(true);
+      if (mode === 'host-save') {
+        setHostSavePending(true);
+        setHostSaveError(null);
+      }
       try {
         const captured = await captureDomElement(el);
         const scaleX = captured.width / Math.max(1, layerSize.width);
@@ -328,8 +358,33 @@ export default function LivePageOverlay({
               }
             : null;
 
-        const targetFormat: ExportFormat = mode === 'copy' ? 'image/png' : saveFormat;
+        const targetFormat: ExportFormat =
+          mode === 'copy' || mode === 'host-save' ? 'image/png' : saveFormat;
         const outUrl = exportAnnotatedCanvas(img, scaledShapes, scaledCrop, targetFormat, 0.92);
+
+        if (mode === 'host-save') {
+          if (!onHostSave) return;
+          const dims = await getImageDimensions(outUrl).catch(() => ({
+            width: captured.width,
+            height: captured.height,
+          }));
+          const res = await onHostSave({
+            imageDataUrl: outUrl,
+            width: dims.width,
+            height: dims.height,
+            note: (noteOverride ?? hostSaveNote).trim(),
+          });
+          if (res.ok) {
+            setHostSaveNote('');
+            setHostSavePopoverOpen(false);
+            onNotify('Uloženo do aplikace.', 'success');
+          } else {
+            const errMsg = res.error || 'Uložení do aplikace se nezdařilo.';
+            setHostSaveError(errMsg);
+            onNotify(errMsg, 'error');
+          }
+          return;
+        }
 
         if (mode === 'copy') {
           const copied = await copyDataUrlToClipboard(outUrl, false);
@@ -345,9 +400,12 @@ export default function LivePageOverlay({
         downloadDataUrl(outUrl, `snipmark-live-${Date.now()}.${ext}`);
         onNotify(`Živý výstřižek byl uložen jako ${ext.toUpperCase()}.`, 'success');
       } catch {
-        onNotify('Nepodařilo se zachytit podkladovou vrstvu.', 'error');
+        const errMsg = 'Nepodařilo se zachytit podkladovou vrstvu.';
+        if (mode === 'host-save') setHostSaveError(errMsg);
+        onNotify(errMsg, 'error');
       } finally {
         setIsExporting(false);
+        if (mode === 'host-save') setHostSavePending(false);
       }
     },
     [
@@ -360,8 +418,36 @@ export default function LivePageOverlay({
       onSendToEditor,
       onClose,
       onNotify,
+      onHostSave,
+      hostSaveNote,
     ]
   );
+
+  const handleOpenHostSavePopover = () => {
+    if (hostSavePopoverOpen) {
+      if (!hostSavePending) setHostSavePopoverOpen(false);
+      return;
+    }
+    setHostSaveError(null);
+    if (!hostSaveNote.trim()) {
+      const collected: string[] = [];
+      for (const sh of shapesRef.current) {
+        if (sh.type === 'textbox') {
+          const txt = getTextBoxPlainText(getTextBoxBlocks(sh)).trim();
+          if (txt) collected.push(txt);
+        } else if (sh.type === 'pin' && sh.noteText?.trim()) {
+          collected.push(`${sh.pinNumber ?? 1}. ${sh.noteText.trim()}`);
+        }
+      }
+      if (collected.length > 0) {
+        setHostSaveNote(collected.join('\n'));
+      }
+    }
+    setHostSavePopoverOpen(true);
+    setTimeout(() => {
+      hostSaveTextareaRef.current?.focus();
+    }, 20);
+  };
 
   // Klávesové zkratky pro živou vrstvu (Ctrl+C, Ctrl+Z, Delete, Esc)
   useEffect(() => {
@@ -399,7 +485,9 @@ export default function LivePageOverlay({
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (editingTextBoxId) {
+        if (hostSavePopoverOpen) {
+          if (!hostSavePending) setHostSavePopoverOpen(false);
+        } else if (editingTextBoxId) {
           setEditingTextBoxId(null);
         } else if (cropRect && activeTool === 'crop') {
           setCropRect(null);
@@ -411,7 +499,17 @@ export default function LivePageOverlay({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [bakeAndExport, selectedShapeId, editingTextBoxId, cropRect, activeTool, pushHistory, onClose]);
+  }, [
+    bakeAndExport,
+    selectedShapeId,
+    editingTextBoxId,
+    cropRect,
+    activeTool,
+    pushHistory,
+    onClose,
+    hostSavePopoverOpen,
+    hostSavePending,
+  ]);
 
   const getCoords = (e: React.PointerEvent): { x: number; y: number } => {
     const canvas = canvasRef.current;
@@ -1447,15 +1545,101 @@ export default function LivePageOverlay({
           type="button"
           disabled={isExporting}
           onClick={() => bakeAndExport('editor')}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+            hostSaveEnabled && onHostSave
+              ? 'bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100'
+              : 'bg-blue-600 hover:bg-blue-500 text-white'
+          }`}
         >
-          {isExporting ? (
+          {isExporting && !hostSavePending ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
           ) : (
             <ArrowRight className="w-3.5 h-3.5" />
           )}
           Otevřít v editoru
         </button>
+
+        {hostSaveEnabled && onHostSave && (
+          <div className="relative">
+            <button
+              type="button"
+              disabled={isExporting || hostSavePending}
+              onClick={handleOpenHostSavePopover}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              {hostSavePending ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {hostSavePending ? 'Ukládám…' : hostSaveLabel || 'Uložit do aplikace'}
+            </button>
+
+            {hostSavePopoverOpen && (
+              <div
+                role="dialog"
+                aria-label="Poznámka ke snímku"
+                onPointerDown={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    bakeAndExport('host-save', hostSaveNote);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    if (!hostSavePending) setHostSavePopoverOpen(false);
+                  }
+                }}
+                className="absolute right-0 top-full mt-2 w-80 max-w-[90vw] bg-slate-900 text-slate-100 border border-slate-700 rounded-xl shadow-xl p-3 z-50"
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-xs font-semibold text-white">Poznámka ke snímku</span>
+                  <span className="text-[11px] text-slate-400">Volitelné</span>
+                </div>
+                <textarea
+                  ref={hostSaveTextareaRef}
+                  rows={3}
+                  maxLength={2000}
+                  value={hostSaveNote}
+                  onChange={(e) => setHostSaveNote(e.target.value)}
+                  placeholder="Popište, čeho se pořízený snímek týká…"
+                  className="w-full px-2.5 py-2 text-xs leading-relaxed bg-slate-800 border border-slate-700 rounded-lg text-white placeholder:text-slate-400 focus:border-blue-500 focus:outline-none resize-y min-h-[64px] max-h-40"
+                />
+                {hostSaveError && (
+                  <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-rose-950/70 border border-rose-500/40 text-[11px] text-rose-200 leading-snug">
+                    {hostSaveError}
+                  </div>
+                )}
+                <div className="mt-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-400">Ctrl+Enter uloží</span>
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={hostSavePending}
+                      onClick={() => setHostSavePopoverOpen(false)}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-300 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      Zrušit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={hostSavePending}
+                      onClick={() => bakeAndExport('host-save', hostSaveNote)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer disabled:opacity-60"
+                    >
+                      {hostSavePending ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      {hostSavePending ? 'Ukládám…' : 'Odeslat'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         <button
           type="button"
