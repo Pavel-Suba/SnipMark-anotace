@@ -2190,7 +2190,7 @@
       clearCropBtn: clearCropBtn,
       toastEl: toastEl,
       toastTimer: null,
-      activeTool: 'arrow',
+      activeTool: 'textbox',
       activeColor: '#ef4444',
       shapes: [],
       history: [],

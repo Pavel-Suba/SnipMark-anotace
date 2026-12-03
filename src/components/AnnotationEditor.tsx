@@ -170,7 +170,7 @@ export default function AnnotationEditor({
   isEmbedMode = false,
   onCloseEmbed,
 }: AnnotationEditorProps) {
-  const [activeTool, setActiveTool] = useState<AnnotationTool>('arrow');
+  const [activeTool, setActiveTool] = useState<AnnotationTool>('textbox');
   const [activeColor, setActiveColor] = useState<string>('#ef4444');
   const [activeStrokeWidth, setActiveStrokeWidth] = useState<number>(4);
   const [activeFontSize, setActiveFontSize] = useState<number>(16);

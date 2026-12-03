@@ -91,7 +91,7 @@ export default function LivePageOverlay({
   onSendToEditor,
   onNotify,
 }: LivePageOverlayProps) {
-  const [activeTool, setActiveTool] = useState<AnnotationTool>('arrow');
+  const [activeTool, setActiveTool] = useState<AnnotationTool>('textbox');
   const [activeColor, setActiveColor] = useState<string>('#ef4444');
   const [shapes, setShapes] = useState<AnnotationShape[]>([]);
   const [draftShape, setDraftShape] = useState<AnnotationShape | null>(null);
