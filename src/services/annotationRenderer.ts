@@ -2,7 +2,9 @@ import {
   AnnotationShape,
   BoundingBox,
   CropRect,
+  DEFAULT_PIN_RADIUS,
   ExportFormat,
+  RectShapeKind,
   TextBoxBlock,
   TextBoxImageBlock,
 } from '../types';
@@ -61,6 +63,157 @@ export function getTextBoxPlainText(blocks: TextBoxBlock[]): string {
 export function getTextBoxImageBlock(shape: AnnotationShape): TextBoxImageBlock | null {
   const blocks = getTextBoxBlocks(shape);
   return blocks.find((b): b is TextBoxImageBlock => b.kind === 'image') ?? null;
+}
+
+export function getRectLineEndpoints(shape: AnnotationShape): {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+} {
+  const scale = shape.scale ?? 1;
+  const rawX = shape.x ?? 0;
+  const rawY = shape.y ?? 0;
+  if (typeof shape.arrowEndX === 'number' && typeof shape.arrowEndY === 'number') {
+    return {
+      x1: rawX,
+      y1: rawY,
+      x2: shape.arrowEndX,
+      y2: shape.arrowEndY,
+    };
+  }
+  const rawW = (shape.width ?? 0) * scale;
+  const rawH = (shape.height ?? 0) * scale;
+  const rx = rawW >= 0 ? rawX : rawX + rawW;
+  const ry = rawH >= 0 ? rawY : rawY + rawH;
+  const rw = Math.abs(rawW);
+  const rh = Math.abs(rawH);
+  return {
+    x1: rx,
+    y1: ry + rh / 2,
+    x2: rx + rw,
+    y2: ry + rh / 2,
+  };
+}
+
+export function convertRectShapeKind(
+  shape: AnnotationShape,
+  nextKind: RectShapeKind
+): AnnotationShape {
+  const prevKind = shape.shapeKind ?? 'rect';
+  if (prevKind === nextKind) return shape;
+
+  if (nextKind === 'line' && prevKind !== 'line') {
+    const box = getShapeBoundingBox(shape);
+    const cy = box.y + box.height / 2;
+    return {
+      ...shape,
+      shapeKind: 'line',
+      x: box.x,
+      y: cy,
+      arrowEndX: box.x + box.width,
+      arrowEndY: cy,
+    };
+  }
+
+  if (nextKind !== 'line' && prevKind === 'line') {
+    const { x1, y1, x2, y2 } = getRectLineEndpoints(shape);
+    const rawW = Math.abs(x2 - x1);
+    const rawH = Math.abs(y2 - y1);
+    const w = Math.max(48, rawW);
+    const h = Math.max(48, rawH);
+    const cx = (x1 + x2) / 2;
+    const cy = (y1 + y2) / 2;
+    return {
+      ...shape,
+      shapeKind: nextKind,
+      x: rawW < 48 ? cx - w / 2 : Math.min(x1, x2),
+      y: rawH < 48 ? cy - h / 2 : Math.min(y1, y2),
+      width: w,
+      height: h,
+      arrowEndX: undefined,
+      arrowEndY: undefined,
+    };
+  }
+
+  return {
+    ...shape,
+    shapeKind: nextKind,
+  };
+}
+
+function buildBasicShapePath(
+  ctx: CanvasRenderingContext2D,
+  kind: Exclude<RectShapeKind, 'line'>,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number
+) {
+  ctx.beginPath();
+  if (kind === 'ellipse') {
+    ctx.ellipse(rx + rw / 2, ry + rh / 2, rw / 2, rh / 2, 0, 0, Math.PI * 2);
+    return;
+  }
+  if (kind === 'triangle') {
+    ctx.moveTo(rx + rw / 2, ry);
+    ctx.lineTo(rx + rw, ry + rh);
+    ctx.lineTo(rx, ry + rh);
+    ctx.closePath();
+    return;
+  }
+  if (kind === 'star') {
+    const cx = rx + rw / 2;
+    const cy = ry + rh / 2;
+    const outerRx = rw / 2;
+    const outerRy = rh / 2;
+    const innerRx = outerRx * 0.42;
+    const innerRy = outerRy * 0.42;
+    for (let i = 0; i < 10; i++) {
+      const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+      const rX = i % 2 === 0 ? outerRx : innerRx;
+      const rY = i % 2 === 0 ? outerRy : innerRy;
+      const px = cx + Math.cos(angle) * rX;
+      const py = cy + Math.sin(angle) * rY;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    return;
+  }
+  ctx.rect(rx, ry, rw, rh);
+}
+
+function drawLineArrowHead(
+  ctx: CanvasRenderingContext2D,
+  tipX: number,
+  tipY: number,
+  angle: number,
+  headLen: number,
+  headHalf: number,
+  color: string,
+  outlineWidth: number
+) {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const baseX = tipX - cos * headLen;
+  const baseY = tipY - sin * headLen;
+  const leftX = baseX - sin * headHalf;
+  const leftY = baseY + cos * headHalf;
+  const rightX = baseX + sin * headHalf;
+  const rightY = baseY - cos * headHalf;
+
+  ctx.beginPath();
+  ctx.moveTo(tipX, tipY);
+  ctx.lineTo(leftX, leftY);
+  ctx.lineTo(rightX, rightY);
+  ctx.closePath();
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = outlineWidth;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.fill();
 }
 
 /**
@@ -182,24 +335,89 @@ export function drawAnnotationShapesOnContext(
         ctx.fill();
       }
     } else if (shape.type === 'rect') {
-      const rawX = shape.x ?? 0;
-      const rawY = shape.y ?? 0;
-      const rawW = (shape.width ?? 0) * scale;
-      const rawH = (shape.height ?? 0) * scale;
-      const rx = rawW >= 0 ? rawX : rawX + rawW;
-      const ry = rawH >= 0 ? rawY : rawY + rawH;
-      const rw = Math.abs(rawW);
-      const rh = Math.abs(rawH);
+      const kind = shape.shapeKind ?? 'rect';
       const sw = Math.max(1.5, (shape.strokeWidth || 3) * scale);
 
-      if (rw >= 2 && rh >= 2) {
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = sw + 2;
-        ctx.strokeRect(rx, ry, rw, rh);
+      if (kind === 'line') {
+        const { x1, y1, x2, y2 } = getRectLineEndpoints(shape);
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const dist = Math.hypot(dx, dy);
 
-        ctx.strokeStyle = shape.color;
-        ctx.lineWidth = sw;
-        ctx.strokeRect(rx, ry, rw, rh);
+        if (dist >= 2) {
+          const angle = Math.atan2(dy, dx);
+          const headLen = Math.min(dist * 0.42, Math.max(13, sw * 3.4));
+          const headHalf = Math.max(6, headLen * 0.52);
+          const hasStart = Boolean(shape.lineArrowStart);
+          const hasEnd = Boolean(shape.lineArrowEnd);
+          const startTrim = hasStart && dist > headLen * 1.4 ? headLen * 0.65 : 0;
+          const endTrim = hasEnd && dist > headLen * 1.4 ? headLen * 0.65 : 0;
+
+          const sx = x1 + Math.cos(angle) * startTrim;
+          const sy = y1 + Math.sin(angle) * startTrim;
+          const ex = x2 - Math.cos(angle) * endTrim;
+          const ey = y2 - Math.sin(angle) * endTrim;
+
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(ex, ey);
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = sw + 2.5;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(ex, ey);
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = shape.color;
+          ctx.lineWidth = sw;
+          ctx.stroke();
+
+          if (hasEnd) {
+            drawLineArrowHead(ctx, x2, y2, angle, headLen, headHalf, shape.color, 2.4);
+          }
+          if (hasStart) {
+            drawLineArrowHead(ctx, x1, y1, angle + Math.PI, headLen, headHalf, shape.color, 2.4);
+          }
+        }
+      } else {
+        const rawX = shape.x ?? 0;
+        const rawY = shape.y ?? 0;
+        const rawW = (shape.width ?? 0) * scale;
+        const rawH = (shape.height ?? 0) * scale;
+        const rx = rawW >= 0 ? rawX : rawX + rawW;
+        const ry = rawH >= 0 ? rawY : rawY + rawH;
+        const rw = Math.abs(rawW);
+        const rh = Math.abs(rawH);
+
+        if (rw >= 2 && rh >= 2) {
+          if (shape.fillColor) {
+            const alpha =
+              typeof shape.fillOpacity === 'number'
+                ? Math.max(0, Math.min(1, shape.fillOpacity))
+                : 0.25;
+            if (alpha > 0) {
+              ctx.save();
+              ctx.globalAlpha = alpha;
+              buildBasicShapePath(ctx, kind, rx, ry, rw, rh);
+              ctx.fillStyle = shape.fillColor;
+              ctx.fill();
+              ctx.restore();
+            }
+          }
+
+          ctx.lineJoin = 'round';
+          buildBasicShapePath(ctx, kind, rx, ry, rw, rh);
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = sw + 2;
+          ctx.stroke();
+
+          buildBasicShapePath(ctx, kind, rx, ry, rw, rh);
+          ctx.strokeStyle = shape.color;
+          ctx.lineWidth = sw;
+          ctx.stroke();
+        }
       }
     } else if (shape.type === 'textbox') {
       const rawX = shape.x ?? 0;
@@ -357,7 +575,7 @@ export function drawAnnotationShapesOnContext(
     } else if (shape.type === 'pin') {
       const cx = shape.x ?? 0;
       const cy = shape.y ?? 0;
-      const r = Math.max(11, (shape.radius ?? 42) * scale);
+      const r = Math.max(11, (shape.radius ?? DEFAULT_PIN_RADIUS) * scale);
 
       // Volitelná směrová šipka z kolíčku
       if (
@@ -455,7 +673,7 @@ function applyCanvasBlurOrPixelate(
   const boxW = ix1 - ix0;
   const boxH = iy1 - iy0;
   const scaleFactor = Math.max(1, Math.abs(m.a));
-  const radius = shape.blurRadius ?? 10;
+  const radius = shape.blurRadius ?? 6;
   const mode = shape.blurMode ?? 'gaussian';
 
   if (mode === 'pixelate') {
@@ -489,7 +707,7 @@ function applyCanvasBlurOrPixelate(
   }
 
   // Skutečné Gaussian rozmazání s ochranným okrajem proti průsvitu hran
-  const blurPx = Math.max(6, Math.round(radius * scaleFactor));
+  const blurPx = Math.max(4, Math.round(radius * scaleFactor));
   const pad = blurPx * 2;
   const sx0 = Math.max(0, ix0 - pad);
   const sy0 = Math.max(0, iy0 - pad);
@@ -618,6 +836,16 @@ function drawWrappedText(
 export function getShapeBoundingBox(shape: AnnotationShape): BoundingBox {
   const scale = shape.scale ?? 1;
 
+  if (shape.type === 'rect' && shape.shapeKind === 'line') {
+    const { x1, y1, x2, y2 } = getRectLineEndpoints(shape);
+    return {
+      x: Math.min(x1, x2),
+      y: Math.min(y1, y2),
+      width: Math.max(12, Math.abs(x2 - x1)),
+      height: Math.max(12, Math.abs(y2 - y1)),
+    };
+  }
+
   if (shape.type === 'rect' || shape.type === 'textbox' || shape.type === 'blur') {
     const rx = shape.x ?? 0;
     const ry = shape.y ?? 0;
@@ -647,7 +875,7 @@ export function getShapeBoundingBox(shape: AnnotationShape): BoundingBox {
   if (shape.type === 'pin') {
     const cx = shape.x ?? 0;
     const cy = shape.y ?? 0;
-    const r = Math.max(11, (shape.radius ?? 42) * scale);
+    const r = Math.max(11, (shape.radius ?? DEFAULT_PIN_RADIUS) * scale);
     return {
       x: cx - r,
       y: cy - r,
@@ -713,10 +941,17 @@ export function findShapeAtPoint(
       continue;
     }
 
+    if (sh.type === 'rect' && sh.shapeKind === 'line') {
+      const { x1, y1, x2, y2 } = getRectLineEndpoints(sh);
+      const dist = distToSegment(x, y, x1, y1, x2, y2);
+      if (dist <= Math.max(12, (sh.strokeWidth || 3) + 8)) return sh;
+      continue;
+    }
+
     if (sh.type === 'pin') {
       const cx = sh.x ?? 0;
       const cy = sh.y ?? 0;
-      const r = Math.max(11, (sh.radius ?? 42) * (sh.scale ?? 1)) + 4;
+      const r = Math.max(11, (sh.radius ?? DEFAULT_PIN_RADIUS) * (sh.scale ?? 1)) + 4;
       if (Math.hypot(x - cx, y - cy) <= r) return sh;
       continue;
     }
@@ -981,7 +1216,7 @@ export function createStarterPreviewDataUrl(): {
       y: 256,
       width: 306,
       height: 30,
-      blurRadius: 10,
+      blurRadius: 6,
       blurMode: 'gaussian',
     },
     {

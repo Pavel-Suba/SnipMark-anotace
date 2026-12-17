@@ -135,6 +135,34 @@
   ];
 
   var LIVE_COLORS = ['#ef4444', '#f97316', '#eab308', '#16a34a', '#2563eb', '#0f172a'];
+  var LIVE_BLUR_STEPS = [4, 6, 10, 16];
+  var LIVE_SHAPE_KINDS = [
+    {
+      id: 'rect',
+      label: 'Obdélník',
+      svg: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1"/></svg>',
+    },
+    {
+      id: 'ellipse',
+      label: 'Elipsa',
+      svg: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><ellipse cx="8" cy="8" rx="5.8" ry="4.6"/></svg>',
+    },
+    {
+      id: 'line',
+      label: 'Čára',
+      svg: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="2.5" y1="12.5" x2="13.5" y2="3.5"/></svg>',
+    },
+    {
+      id: 'triangle',
+      label: 'Trojúhelník',
+      svg: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><polygon points="8,2.4 13.8,13 2.2,13"/></svg>',
+    },
+    {
+      id: 'star',
+      label: 'Hvězda',
+      svg: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"><polygon points="8,1.8 9.9,5.6 14.1,6.2 11,9.1 11.8,13.3 8,11.3 4.2,13.3 5,9.1 1.9,6.2 6.1,5.6"/></svg>',
+    },
+  ];
 
   function createCancelError() {
     var err = new Error('SnipMark countdown cancelled');
@@ -695,7 +723,117 @@
   }
 
   function getPinRadius(s) {
-    return Math.max(11, (s.radius || 24) * (s.scale || 1));
+    return Math.max(11, (s.radius || 23) * (s.scale || 1));
+  }
+
+  function getRectLineEndpoints(s) {
+    var scale = s.scale || 1;
+    var x1 = s.x || 0;
+    var y1 = s.y || 0;
+    var x2 =
+      typeof s.arrowEndX === 'number'
+        ? s.arrowEndX
+        : x1 + (typeof s.width === 'number' ? s.width * scale : 0);
+    var y2 =
+      typeof s.arrowEndY === 'number'
+        ? s.arrowEndY
+        : y1 + (typeof s.height === 'number' ? s.height * scale : 0);
+    return { x1: x1, y1: y1, x2: x2, y2: y2 };
+  }
+
+  function convertRectShapeKind(s, nextKind) {
+    var copy = cloneShapes([s])[0];
+    var prevKind = copy.shapeKind || 'rect';
+    if (prevKind === nextKind) return copy;
+
+    if (nextKind === 'line') {
+      var box = getShapeBox(copy);
+      copy.shapeKind = 'line';
+      copy.x = box.x;
+      copy.y = box.y + box.height / 2;
+      copy.arrowEndX = box.x + Math.max(40, box.width);
+      copy.arrowEndY = box.y + box.height / 2;
+      copy.width = Math.max(40, box.width);
+      copy.height = 0;
+      return copy;
+    }
+
+    if (prevKind === 'line') {
+      var pts = getRectLineEndpoints(copy);
+      var minX = Math.min(pts.x1, pts.x2);
+      var minY = Math.min(pts.y1, pts.y2);
+      copy.shapeKind = nextKind;
+      copy.x = minX;
+      copy.y = minY;
+      copy.width = Math.max(44, Math.abs(pts.x2 - pts.x1));
+      copy.height = Math.max(44, Math.abs(pts.y2 - pts.y1));
+      delete copy.arrowEndX;
+      delete copy.arrowEndY;
+      return copy;
+    }
+
+    copy.shapeKind = nextKind;
+    return copy;
+  }
+
+  function buildBasicShapePath(ctx, kind, x, y, w, h) {
+    ctx.beginPath();
+    if (kind === 'ellipse') {
+      ctx.ellipse(x + w / 2, y + h / 2, Math.max(1, w / 2), Math.max(1, h / 2), 0, 0, Math.PI * 2);
+      ctx.closePath();
+      return;
+    }
+    if (kind === 'triangle') {
+      ctx.moveTo(x + w / 2, y);
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x, y + h);
+      ctx.closePath();
+      return;
+    }
+    if (kind === 'star') {
+      var cx = x + w / 2;
+      var cy = y + h / 2;
+      var outerRx = Math.max(2, w / 2);
+      var outerRy = Math.max(2, h / 2);
+      var innerRx = outerRx * 0.4;
+      var innerRy = outerRy * 0.4;
+      for (var i = 0; i < 10; i++) {
+        var ang = -Math.PI / 2 + (i * Math.PI) / 5;
+        var rx = i % 2 === 0 ? outerRx : innerRx;
+        var ry = i % 2 === 0 ? outerRy : innerRy;
+        var px = cx + Math.cos(ang) * rx;
+        var py = cy + Math.sin(ang) * ry;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      return;
+    }
+    ctx.rect(x, y, w, h);
+  }
+
+  function drawLineArrowHead(ctx, tipX, tipY, fromX, fromY, color, strokeWidth) {
+    var angle = Math.atan2(tipY - fromY, tipX - fromX);
+    var headLen = Math.max(11, strokeWidth * 3.6);
+    var spread = Math.PI / 6.2;
+
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(
+      tipX - headLen * Math.cos(angle - spread),
+      tipY - headLen * Math.sin(angle - spread)
+    );
+    ctx.lineTo(
+      tipX - headLen * Math.cos(angle + spread),
+      tipY - headLen * Math.sin(angle + spread)
+    );
+    ctx.closePath();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = Math.max(2, strokeWidth * 0.65);
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.fill();
   }
 
   function getTextBoxText(s) {
@@ -789,18 +927,23 @@
 
   function getShapeBox(s) {
     var scale = s.scale || 1;
-    if (s.type === 'arrow') {
-      var x1 = s.x || 0;
-      var y1 = s.y || 0;
-      var x2 = typeof s.arrowEndX === 'number' ? s.arrowEndX : x1;
-      var y2 = typeof s.arrowEndY === 'number' ? s.arrowEndY : y1;
-      var minX = Math.min(x1, x2);
-      var minY = Math.min(y1, y2);
+    if (s.type === 'arrow' || (s.type === 'rect' && s.shapeKind === 'line')) {
+      var ptsLine =
+        s.type === 'rect'
+          ? getRectLineEndpoints(s)
+          : {
+              x1: s.x || 0,
+              y1: s.y || 0,
+              x2: typeof s.arrowEndX === 'number' ? s.arrowEndX : s.x || 0,
+              y2: typeof s.arrowEndY === 'number' ? s.arrowEndY : s.y || 0,
+            };
+      var minX = Math.min(ptsLine.x1, ptsLine.x2);
+      var minY = Math.min(ptsLine.y1, ptsLine.y2);
       return {
         x: minX,
         y: minY,
-        width: Math.max(12, Math.abs(x2 - x1)),
-        height: Math.max(12, Math.abs(y2 - y1)),
+        width: Math.max(12, Math.abs(ptsLine.x2 - ptsLine.x1)),
+        height: Math.max(12, Math.abs(ptsLine.y2 - ptsLine.y1)),
       };
     }
     if (s.type === 'pin') {
@@ -869,19 +1012,29 @@
       } else {
         var box = getShapeBox(s);
         if (s.type === 'rect') {
+          if (s.shapeKind === 'line') {
+            var lPts = getRectLineEndpoints(s);
+            var ld = distPointToSegment(x, y, lPts.x1, lPts.y1, lPts.x2, lPts.y2);
+            if (ld <= Math.max(12, (s.strokeWidth || 3) * 2)) return s;
+            continue;
+          }
           var inOuter =
             x >= box.x - 8 &&
             x <= box.x + box.width + 8 &&
             y >= box.y - 8 &&
             y <= box.y + box.height + 8;
-          var inInner =
-            box.width > 24 &&
-            box.height > 24 &&
-            x >= box.x + 8 &&
-            x <= box.x + box.width - 8 &&
-            y >= box.y + 8 &&
-            y <= box.y + box.height - 8;
-          if (inOuter && !inInner) return s;
+          if (s.fillColor) {
+            if (inOuter) return s;
+          } else {
+            var inInner =
+              box.width > 24 &&
+              box.height > 24 &&
+              x >= box.x + 8 &&
+              x <= box.x + box.width - 8 &&
+              y >= box.y + 8 &&
+              y <= box.y + box.height - 8;
+            if (inOuter && !inInner) return s;
+          }
         } else {
           if (x >= box.x - 6 && x <= box.x + box.width + 6 && y >= box.y - 6 && y <= box.y + box.height + 6) {
             return s;
@@ -949,7 +1102,7 @@
             ctx.setLineDash([]);
           } else if (cleanSourceCanvas) {
             var blurMode = shape.blurMode || 'gaussian';
-            var radiusVal = shape.blurRadius || 10;
+            var radiusVal = shape.blurRadius || 6;
             if (blurMode === 'pixelate') {
               var blockSize = Math.max(4, Math.round(radiusVal * 0.9 * blurScale));
               var tinyW = Math.max(1, Math.round(bBox.width / blockSize));
@@ -980,7 +1133,7 @@
               ctx.beginPath();
               ctx.rect(bBox.x, bBox.y, bBox.width, bBox.height);
               ctx.clip();
-              var radiusPx = Math.max(6, Math.round(radiusVal * blurScale));
+              var radiusPx = Math.max(4, Math.round(radiusVal * blurScale));
               ctx.filter = 'blur(' + radiusPx + 'px)';
               ctx.drawImage(cleanSourceCanvas, 0, 0);
               ctx.filter = 'none';
@@ -1031,15 +1184,68 @@
           ctx.fill();
         }
       } else if (shape.type === 'rect') {
-        var rBox = getShapeBox(shape);
+        var rKind = shape.shapeKind || 'rect';
         var rsw = Math.max(1.5, (shape.strokeWidth || 3) * scale);
-        if (rBox.width >= 2 && rBox.height >= 2) {
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = rsw + 2;
-          ctx.strokeRect(rBox.x, rBox.y, rBox.width, rBox.height);
-          ctx.strokeStyle = shape.color;
-          ctx.lineWidth = rsw;
-          ctx.strokeRect(rBox.x, rBox.y, rBox.width, rBox.height);
+        if (rKind === 'line') {
+          var lPts = getRectLineEndpoints(shape);
+          var lDist = Math.hypot(lPts.x2 - lPts.x1, lPts.y2 - lPts.y1);
+          if (lDist >= 2) {
+            var lAng = Math.atan2(lPts.y2 - lPts.y1, lPts.x2 - lPts.x1);
+            var headTrim = Math.min(lDist * 0.35, Math.max(7, rsw * 2.2));
+            var sx = shape.lineArrowStart ? lPts.x1 + Math.cos(lAng) * headTrim : lPts.x1;
+            var sy = shape.lineArrowStart ? lPts.y1 + Math.sin(lAng) * headTrim : lPts.y1;
+            var ex = shape.lineArrowEnd ? lPts.x2 - Math.cos(lAng) * headTrim : lPts.x2;
+            var ey = shape.lineArrowEnd ? lPts.y2 - Math.sin(lAng) * headTrim : lPts.y2;
+
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.lineTo(ex, ey);
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = rsw + 2;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.lineTo(ex, ey);
+            ctx.strokeStyle = shape.color;
+            ctx.lineWidth = rsw;
+            ctx.stroke();
+
+            if (shape.lineArrowStart) {
+              drawLineArrowHead(ctx, lPts.x1, lPts.y1, lPts.x2, lPts.y2, shape.color, rsw);
+            }
+            if (shape.lineArrowEnd) {
+              drawLineArrowHead(ctx, lPts.x2, lPts.y2, lPts.x1, lPts.y1, shape.color, rsw);
+            }
+          }
+        } else {
+          var rBox = getShapeBox(shape);
+          if (rBox.width >= 2 && rBox.height >= 2) {
+            if (shape.fillColor) {
+              var fOp =
+                typeof shape.fillOpacity === 'number'
+                  ? Math.max(0, Math.min(1, shape.fillOpacity))
+                  : 0.25;
+              if (fOp > 0) {
+                ctx.save();
+                buildBasicShapePath(ctx, rKind, rBox.x, rBox.y, rBox.width, rBox.height);
+                ctx.globalAlpha = fOp;
+                ctx.fillStyle = shape.fillColor;
+                ctx.fill();
+                ctx.restore();
+              }
+            }
+            ctx.lineJoin = rKind === 'triangle' || rKind === 'star' ? 'round' : 'miter';
+            buildBasicShapePath(ctx, rKind, rBox.x, rBox.y, rBox.width, rBox.height);
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = rsw + 2;
+            ctx.stroke();
+            buildBasicShapePath(ctx, rKind, rBox.x, rBox.y, rBox.width, rBox.height);
+            ctx.strokeStyle = shape.color;
+            ctx.lineWidth = rsw;
+            ctx.stroke();
+          }
         }
       } else if (shape.type === 'textbox') {
         var tBox = getShapeBox(shape);
@@ -1161,7 +1367,12 @@
         ctx.fillText(String(shape.pinNumber || 1), px, py + 0.5);
       }
 
-      if (isLiveOverlay && selectedId === shape.id && shape.type !== 'arrow') {
+      if (
+        isLiveOverlay &&
+        selectedId === shape.id &&
+        shape.type !== 'arrow' &&
+        !(shape.type === 'rect' && shape.shapeKind === 'line')
+      ) {
         var sb = getShapeBox(shape);
         ctx.strokeStyle = '#2563eb';
         ctx.lineWidth = 1.5;
@@ -1295,7 +1506,7 @@
       div.style.width = box.width + 'px';
       div.style.height = box.height + 'px';
       div.style.borderRadius = '2px';
-      var br = sh.blurRadius || 10;
+      var br = sh.blurRadius || 6;
       div.style.backdropFilter = 'blur(' + br + 'px)';
       div.style.webkitBackdropFilter = 'blur(' + br + 'px)';
       div.style.backgroundColor =
@@ -1470,20 +1681,25 @@
     }
     if (!selected) return;
 
-    if (selected.type === 'arrow') {
-      var x1 = selected.x || 0;
-      var y1 = selected.y || 0;
-      var x2 = typeof selected.arrowEndX === 'number' ? selected.arrowEndX : x1;
-      var y2 = typeof selected.arrowEndY === 'number' ? selected.arrowEndY : y1;
+    if (selected.type === 'arrow' || (selected.type === 'rect' && selected.shapeKind === 'line')) {
+      var epPts =
+        selected.type === 'rect'
+          ? getRectLineEndpoints(selected)
+          : {
+              x1: selected.x || 0,
+              y1: selected.y || 0,
+              x2: typeof selected.arrowEndX === 'number' ? selected.arrowEndX : selected.x || 0,
+              y2: typeof selected.arrowEndY === 'number' ? selected.arrowEndY : selected.y || 0,
+            };
 
       var h1 = document.createElement('div');
       h1.setAttribute('data-snipmark-ignore', 'true');
-      h1.title = 'Tažením posunete začátek šipky';
+      h1.title = selected.type === 'arrow' ? 'Tažením posunete začátek šipky' : 'Tažením posunete začátek čáry';
       h1.style.cssText =
         'position:absolute;width:16px;height:16px;border-radius:9999px;background:#fff;border:2px solid #0f172a;box-shadow:0 2px 6px rgba(0,0,0,0.28);cursor:grab;pointer-events:auto;left:' +
-        (x1 - 8) +
+        (epPts.x1 - 8) +
         'px;top:' +
-        (y1 - 8) +
+        (epPts.y1 - 8) +
         'px;';
       h1.addEventListener('pointerdown', function (e) {
         e.stopPropagation();
@@ -1495,12 +1711,12 @@
 
       var h2 = document.createElement('div');
       h2.setAttribute('data-snipmark-ignore', 'true');
-      h2.title = 'Tažením namíříte hrot šipky';
+      h2.title = selected.type === 'arrow' ? 'Tažením namíříte hrot šipky' : 'Tažením posunete konec čáry';
       h2.style.cssText =
         'position:absolute;width:18px;height:18px;border-radius:9999px;background:#fbbf24;border:2px solid #0f172a;box-shadow:0 2px 6px rgba(0,0,0,0.28);cursor:grab;pointer-events:auto;left:' +
-        (x2 - 9) +
+        (epPts.x2 - 9) +
         'px;top:' +
-        (y2 - 9) +
+        (epPts.y2 - 9) +
         'px;';
       h2.addEventListener('pointerdown', function (e) {
         e.stopPropagation();
@@ -1513,10 +1729,10 @@
 
     var box = getShapeBox(selected);
 
-    // Rohový resize úchyt pro změnu velikosti (blur, rect, textbox, pin)
+    // Rohový resize úchyt pro změnu velikosti (blur, plošný tvar, textbox, pin)
     if (
       selected.type === 'blur' ||
-      selected.type === 'rect' ||
+      (selected.type === 'rect' && selected.shapeKind !== 'line') ||
       selected.type === 'textbox' ||
       selected.type === 'pin'
     ) {
@@ -1575,12 +1791,13 @@
       layer.appendChild(rayHandle);
     }
 
+    var barPad = selected.type === 'rect' ? 190 : 110;
     var bar = document.createElement('div');
     bar.setAttribute('data-snipmark-ignore', 'true');
     var barTop = box.y >= 54 ? box.y - 40 : Math.min(window.innerHeight - 48, box.y + box.height + 10);
     bar.style.cssText =
-      'position:absolute;transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-radius:8px;box-shadow:0 6px 18px rgba(15,23,42,0.35);border:1px solid #334155;display:flex;align-items:center;gap:6px;white-space:nowrap;pointer-events:auto;font-family:system-ui,-apple-system,sans-serif;font-size:11px;left:' +
-      Math.max(110, Math.min(window.innerWidth - 110, box.x + box.width / 2)) +
+      'position:absolute;transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-radius:8px;box-shadow:0 6px 18px rgba(15,23,42,0.35);border:1px solid #334155;display:flex;align-items:center;gap:5px;white-space:nowrap;pointer-events:auto;font-family:system-ui,-apple-system,sans-serif;font-size:11px;left:' +
+      Math.max(barPad, Math.min(window.innerWidth - barPad, box.x + box.width / 2)) +
       'px;top:' +
       Math.max(8, barTop) +
       'px;';
@@ -1607,27 +1824,152 @@
           'Přepnout rozmazání / mozaika',
           function () {
             liveState.history.push(cloneShapes(liveState.shapes));
-            selected.blurMode = (selected.blurMode || 'gaussian') === 'gaussian' ? 'pixelate' : 'gaussian';
+            var nextMode = (selected.blurMode || 'gaussian') === 'gaussian' ? 'pixelate' : 'gaussian';
+            selected.blurMode = nextMode;
+            liveState.activeBlurMode = nextMode;
             renderLiveOverlayScene();
           }
         )
       );
       bar.appendChild(
         mkMiniBtn(
-          (selected.blurRadius || 10) + 'px',
+          (selected.blurRadius || 6) + 'px',
           'Přepnout sílu rozmazání',
           function () {
             liveState.history.push(cloneShapes(liveState.shapes));
-            var steps = [6, 10, 16, 24];
-            var cur = selected.blurRadius || 10;
-            var idx = steps.indexOf(cur);
-            selected.blurRadius = steps[(idx + 1) % steps.length];
+            var cur = selected.blurRadius || 6;
+            var idx = LIVE_BLUR_STEPS.indexOf(cur);
+            var nextRadius = LIVE_BLUR_STEPS[(idx + 1) % LIVE_BLUR_STEPS.length];
+            selected.blurRadius = nextRadius;
+            liveState.activeBlurRadius = nextRadius;
             renderLiveOverlayScene();
           },
           'font-family:ui-monospace,monospace;'
         )
       );
     } else if (selected.type === 'arrow' || selected.type === 'rect' || selected.type === 'pen' || selected.type === 'highlighter') {
+      if (selected.type === 'rect') {
+        var curKind = selected.shapeKind || 'rect';
+        var curFill = selected.fillColor || null;
+        var curOpacity = typeof selected.fillOpacity === 'number' ? selected.fillOpacity : 0.25;
+        LIVE_SHAPE_KINDS.forEach(function (opt) {
+          var sbBtn = document.createElement('button');
+          sbBtn.type = 'button';
+          sbBtn.title = 'Změnit tvar na: ' + opt.label;
+          sbBtn.innerHTML = opt.svg;
+          sbBtn.style.cssText =
+            'display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:5px;border:none;cursor:pointer;' +
+            (curKind === opt.id ? 'background:#2563eb;color:#ffffff;' : 'background:transparent;color:#cbd5e1;');
+          sbBtn.addEventListener('click', function () {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            liveState.activeShapeKind = opt.id;
+            var updated = convertRectShapeKind(selected, opt.id);
+            for (var si = 0; si < liveState.shapes.length; si++) {
+              if (liveState.shapes[si].id === selected.id) {
+                liveState.shapes[si] = updated;
+                break;
+              }
+            }
+            renderLiveOverlayScene();
+          });
+          bar.appendChild(sbBtn);
+        });
+        var sepRect1 = document.createElement('div');
+        sepRect1.style.cssText = 'width:1px;height:14px;background:#334155;margin:0 2px;';
+        bar.appendChild(sepRect1);
+
+        if (curKind === 'line') {
+          bar.appendChild(
+            mkMiniBtn(
+              '←',
+              'Šipka vlevo',
+              function () {
+                liveState.history.push(cloneShapes(liveState.shapes));
+                selected.lineArrowStart = !selected.lineArrowStart;
+                liveState.activeLineArrowStart = Boolean(selected.lineArrowStart);
+                renderLiveOverlayScene();
+              },
+              selected.lineArrowStart ? 'background:#2563eb;color:#fff;' : 'background:#1e293b;color:#cbd5e1;'
+            )
+          );
+          bar.appendChild(
+            mkMiniBtn(
+              '→',
+              'Šipka vpravo',
+              function () {
+                liveState.history.push(cloneShapes(liveState.shapes));
+                selected.lineArrowEnd = !selected.lineArrowEnd;
+                liveState.activeLineArrowEnd = Boolean(selected.lineArrowEnd);
+                renderLiveOverlayScene();
+              },
+              selected.lineArrowEnd ? 'background:#2563eb;color:#fff;' : 'background:#1e293b;color:#cbd5e1;'
+            )
+          );
+        } else {
+          bar.appendChild(
+            mkMiniBtn(
+              'Bez',
+              'Bez výplně',
+              function () {
+                liveState.history.push(cloneShapes(liveState.shapes));
+                selected.fillColor = null;
+                liveState.activeFillColor = null;
+                renderLiveOverlayScene();
+              },
+              !curFill ? 'background:#334155;color:#fff;border:1px solid #94a3b8;' : 'background:#1e293b;color:#94a3b8;'
+            )
+          );
+          LIVE_COLORS.forEach(function (hex) {
+            var fb = document.createElement('button');
+            fb.type = 'button';
+            fb.title = 'Výplň ' + hex;
+            fb.style.cssText =
+              'width:14px;height:14px;border-radius:3px;cursor:pointer;background:' +
+              hex +
+              ';border:1px solid ' +
+              (curFill === hex ? '#ffffff' : '#475569') +
+              ';';
+            fb.addEventListener('click', function () {
+              liveState.history.push(cloneShapes(liveState.shapes));
+              var nextOp = curOpacity > 0 ? curOpacity : 0.25;
+              selected.fillColor = hex;
+              selected.fillOpacity = nextOp;
+              liveState.activeFillColor = hex;
+              liveState.activeFillOpacity = nextOp;
+              renderLiveOverlayScene();
+            });
+            bar.appendChild(fb);
+          });
+          if (curFill) {
+            bar.appendChild(
+              mkMiniBtn('−', 'Snížit krytí výplně', function () {
+                liveState.history.push(cloneShapes(liveState.shapes));
+                var nextOp = Math.max(0.1, Math.round((curOpacity - 0.15) * 100) / 100);
+                selected.fillOpacity = nextOp;
+                liveState.activeFillOpacity = nextOp;
+                renderLiveOverlayScene();
+              }, 'width:18px;padding:2px 0;')
+            );
+            var opSpan = document.createElement('span');
+            opSpan.textContent = Math.round(curOpacity * 100) + '%';
+            opSpan.style.cssText = 'font-family:ui-monospace,monospace;font-size:10px;';
+            bar.appendChild(opSpan);
+            bar.appendChild(
+              mkMiniBtn('+', 'Zvýšit krytí výplně', function () {
+                liveState.history.push(cloneShapes(liveState.shapes));
+                var nextOp = Math.min(1, Math.round((curOpacity + 0.15) * 100) / 100);
+                selected.fillOpacity = nextOp;
+                liveState.activeFillOpacity = nextOp;
+                renderLiveOverlayScene();
+              }, 'width:18px;padding:2px 0;')
+            );
+          }
+        }
+        var sepRect2 = document.createElement('div');
+        sepRect2.style.cssText = 'width:1px;height:14px;background:#334155;margin:0 2px;';
+        bar.appendChild(sepRect2);
+      }
+
       var defaultW = selected.type === 'highlighter' ? 18 : selected.type === 'rect' ? 3 : 4;
       var minW = selected.type === 'highlighter' ? 8 : 2;
       var maxW = selected.type === 'highlighter' ? 36 : 16;
@@ -1654,18 +1996,18 @@
       bar.appendChild(
         mkMiniBtn('−', 'Zmenšit bod', function () {
           liveState.history.push(cloneShapes(liveState.shapes));
-          selected.radius = Math.max(11, (selected.radius || 24) - 2);
+          selected.radius = Math.max(11, (selected.radius || 23) - 2);
           renderLiveOverlayScene();
         }, 'width:20px;padding:2px 0;')
       );
       var pinSpan = document.createElement('span');
-      pinSpan.textContent = Math.round((selected.radius || 24) * 2) + 'px';
+      pinSpan.textContent = Math.round((selected.radius || 23) * 2) + 'px';
       pinSpan.style.fontFamily = 'ui-monospace,monospace';
       bar.appendChild(pinSpan);
       bar.appendChild(
         mkMiniBtn('+', 'Zvětšit bod', function () {
           liveState.history.push(cloneShapes(liveState.shapes));
-          selected.radius = Math.min(80, (selected.radius || 24) + 2);
+          selected.radius = Math.min(80, (selected.radius || 23) + 2);
           renderLiveOverlayScene();
         }, 'width:20px;padding:2px 0;')
       );
@@ -1747,17 +2089,16 @@
       btn.style.background = active ? '#2563eb' : 'transparent';
       btn.style.color = active ? '#ffffff' : '#cbd5e1';
     }
-    var selectedColor = null;
+    var selectedShape = null;
     if (liveState.selectedId) {
       for (var sc = 0; sc < liveState.shapes.length; sc++) {
         if (liveState.shapes[sc].id === liveState.selectedId) {
-          if (liveState.shapes[sc].type !== 'blur' && liveState.shapes[sc].color) {
-            selectedColor = liveState.shapes[sc].color;
-          }
+          selectedShape = liveState.shapes[sc];
           break;
         }
       }
     }
+    var selectedColor = selectedShape && selectedShape.type !== 'blur' && selectedShape.color ? selectedShape.color : null;
     var activeSwatch = selectedColor || liveState.activeColor;
     var colorBtns = liveState.toolbar.querySelectorAll('button[data-live-color]');
     for (var j = 0; j < colorBtns.length; j++) {
@@ -1768,6 +2109,92 @@
       cb.style.outlineOffset = isSel ? '1px' : '0';
       cb.style.borderColor = isSel ? '#ffffff' : '#475569';
     }
+
+    if (liveState.rectStrip) {
+      var showRectStrip = liveState.activeTool === 'rect' || (selectedShape && selectedShape.type === 'rect');
+      liveState.rectStrip.style.display = showRectStrip ? 'inline-flex' : 'none';
+      if (showRectStrip) {
+        var selRect = selectedShape && selectedShape.type === 'rect' ? selectedShape : null;
+        var curKind = selRect ? selRect.shapeKind || 'rect' : liveState.activeShapeKind;
+        var curFill = selRect ? selRect.fillColor || null : liveState.activeFillColor;
+        var curOpacity =
+          selRect && typeof selRect.fillOpacity === 'number'
+            ? selRect.fillOpacity
+            : liveState.activeFillOpacity;
+        var curArrowStart = selRect ? Boolean(selRect.lineArrowStart) : liveState.activeLineArrowStart;
+        var curArrowEnd = selRect ? Boolean(selRect.lineArrowEnd) : liveState.activeLineArrowEnd;
+
+        var shapeBtns = liveState.rectStrip.querySelectorAll('button[data-live-shape-kind]');
+        for (var sk = 0; sk < shapeBtns.length; sk++) {
+          var sbtn = shapeBtns[sk];
+          var sActive = sbtn.getAttribute('data-live-shape-kind') === curKind;
+          sbtn.style.background = sActive ? '#2563eb' : 'transparent';
+          sbtn.style.color = sActive ? '#ffffff' : '#cbd5e1';
+        }
+        if (liveState.rectLineArrowsWrap) {
+          liveState.rectLineArrowsWrap.style.display = curKind === 'line' ? 'inline-flex' : 'none';
+          if (liveState.rectArrowStartBtn) {
+            liveState.rectArrowStartBtn.style.background = curArrowStart ? '#2563eb' : '#1e293b';
+            liveState.rectArrowStartBtn.style.color = curArrowStart ? '#ffffff' : '#cbd5e1';
+          }
+          if (liveState.rectArrowEndBtn) {
+            liveState.rectArrowEndBtn.style.background = curArrowEnd ? '#2563eb' : '#1e293b';
+            liveState.rectArrowEndBtn.style.color = curArrowEnd ? '#ffffff' : '#cbd5e1';
+          }
+        }
+        if (liveState.rectFillWrap) {
+          liveState.rectFillWrap.style.display = curKind === 'line' ? 'none' : 'inline-flex';
+          if (liveState.rectNoFillBtn) {
+            liveState.rectNoFillBtn.style.borderColor = !curFill ? '#ffffff' : '#475569';
+            liveState.rectNoFillBtn.style.background = !curFill ? '#334155' : '#1e293b';
+          }
+          var fillBtns = liveState.rectFillWrap.querySelectorAll('button[data-live-fill]');
+          for (var fk = 0; fk < fillBtns.length; fk++) {
+            var fbtn = fillBtns[fk];
+            var fHex = fbtn.getAttribute('data-live-fill');
+            fbtn.style.borderColor = curFill === fHex ? '#ffffff' : '#475569';
+            fbtn.style.outline = curFill === fHex ? '1px solid #60a5fa' : 'none';
+          }
+          if (liveState.rectOpacityWrap) {
+            liveState.rectOpacityWrap.style.display = curFill ? 'inline-flex' : 'none';
+            if (liveState.rectOpacityInput) {
+              liveState.rectOpacityInput.value = String(Math.round(curOpacity * 100));
+            }
+            if (liveState.rectOpacityLabel) {
+              liveState.rectOpacityLabel.textContent = Math.round(curOpacity * 100) + '%';
+            }
+          }
+        }
+      }
+    }
+
+    if (liveState.blurStrip) {
+      var showBlurStrip = liveState.activeTool === 'blur' || (selectedShape && selectedShape.type === 'blur');
+      liveState.blurStrip.style.display = showBlurStrip ? 'inline-flex' : 'none';
+      if (showBlurStrip) {
+        var selBlur = selectedShape && selectedShape.type === 'blur' ? selectedShape : null;
+        var curBlurMode = selBlur ? selBlur.blurMode || 'gaussian' : liveState.activeBlurMode;
+        var curBlurRadius = selBlur ? selBlur.blurRadius || 6 : liveState.activeBlurRadius;
+        if (liveState.blurGaussianBtn) {
+          liveState.blurGaussianBtn.style.background = curBlurMode === 'gaussian' ? '#2563eb' : 'transparent';
+          liveState.blurGaussianBtn.style.color = curBlurMode === 'gaussian' ? '#ffffff' : '#cbd5e1';
+        }
+        if (liveState.blurPixelateBtn) {
+          liveState.blurPixelateBtn.style.background = curBlurMode === 'pixelate' ? '#2563eb' : 'transparent';
+          liveState.blurPixelateBtn.style.color = curBlurMode === 'pixelate' ? '#ffffff' : '#cbd5e1';
+        }
+        var blurStepBtns = liveState.blurStrip.querySelectorAll('button[data-live-blur-step]');
+        for (var bk = 0; bk < blurStepBtns.length; bk++) {
+          var bbtn = blurStepBtns[bk];
+          var bVal = parseInt(bbtn.getAttribute('data-live-blur-step'), 10);
+          var bAct = bVal === curBlurRadius;
+          bbtn.style.background = bAct ? '#2563eb' : '#1e293b';
+          bbtn.style.color = bAct ? '#ffffff' : '#cbd5e1';
+          bbtn.style.borderColor = bAct ? '#3b82f6' : '#334155';
+        }
+      }
+    }
+
     if (liveState.clearCropBtn) {
       liveState.clearCropBtn.style.display = liveState.cropRect ? 'inline-flex' : 'none';
     }
@@ -2415,6 +2842,281 @@
       toolbar.appendChild(cb);
     });
 
+    var rectStrip = document.createElement('div');
+    rectStrip.style.cssText = 'display:none;align-items:center;gap:5px;';
+    var rectSep = document.createElement('div');
+    rectSep.style.cssText = 'width:1px;height:20px;background:#334155;';
+    rectStrip.appendChild(rectSep);
+
+    var shapeKindWrap = document.createElement('div');
+    shapeKindWrap.style.cssText =
+      'display:inline-flex;align-items:center;gap:2px;background:rgba(30,41,59,0.85);padding:2px;border-radius:7px;border:1px solid #334155;';
+    LIVE_SHAPE_KINDS.forEach(function (opt) {
+      var skBtn = document.createElement('button');
+      skBtn.type = 'button';
+      skBtn.setAttribute('data-live-shape-kind', opt.id);
+      skBtn.title = opt.label;
+      skBtn.innerHTML = opt.svg;
+      skBtn.style.cssText =
+        'display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:5px;border:none;cursor:pointer;';
+      skBtn.addEventListener('click', function () {
+        if (!liveState) return;
+        liveState.activeShapeKind = opt.id;
+        if (liveState.selectedId) {
+          for (var i = 0; i < liveState.shapes.length; i++) {
+            if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'rect') {
+              liveState.history.push(cloneShapes(liveState.shapes));
+              liveState.shapes[i] = convertRectShapeKind(liveState.shapes[i], opt.id);
+              break;
+            }
+          }
+        }
+        renderLiveOverlayScene();
+      });
+      shapeKindWrap.appendChild(skBtn);
+    });
+    rectStrip.appendChild(shapeKindWrap);
+
+    var rectLineArrowsWrap = document.createElement('div');
+    rectLineArrowsWrap.style.cssText = 'display:none;align-items:center;gap:3px;';
+    var rectArrowStartBtn = document.createElement('button');
+    rectArrowStartBtn.type = 'button';
+    rectArrowStartBtn.textContent = '←';
+    rectArrowStartBtn.title = 'Šipka vlevo';
+    rectArrowStartBtn.style.cssText =
+      'padding:3px 7px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:11px;font-weight:700;cursor:pointer;';
+    rectArrowStartBtn.addEventListener('click', function () {
+      if (!liveState) return;
+      var selRect = null;
+      for (var i = 0; i < liveState.shapes.length; i++) {
+        if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'rect') {
+          selRect = liveState.shapes[i];
+          break;
+        }
+      }
+      var next = selRect ? !selRect.lineArrowStart : !liveState.activeLineArrowStart;
+      liveState.activeLineArrowStart = next;
+      if (selRect) {
+        liveState.history.push(cloneShapes(liveState.shapes));
+        selRect.lineArrowStart = next;
+      }
+      renderLiveOverlayScene();
+    });
+    rectLineArrowsWrap.appendChild(rectArrowStartBtn);
+
+    var rectArrowEndBtn = document.createElement('button');
+    rectArrowEndBtn.type = 'button';
+    rectArrowEndBtn.textContent = '→';
+    rectArrowEndBtn.title = 'Šipka vpravo';
+    rectArrowEndBtn.style.cssText =
+      'padding:3px 7px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:11px;font-weight:700;cursor:pointer;';
+    rectArrowEndBtn.addEventListener('click', function () {
+      if (!liveState) return;
+      var selRect = null;
+      for (var i = 0; i < liveState.shapes.length; i++) {
+        if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'rect') {
+          selRect = liveState.shapes[i];
+          break;
+        }
+      }
+      var next = selRect ? !selRect.lineArrowEnd : !liveState.activeLineArrowEnd;
+      liveState.activeLineArrowEnd = next;
+      if (selRect) {
+        liveState.history.push(cloneShapes(liveState.shapes));
+        selRect.lineArrowEnd = next;
+      }
+      renderLiveOverlayScene();
+    });
+    rectLineArrowsWrap.appendChild(rectArrowEndBtn);
+    rectStrip.appendChild(rectLineArrowsWrap);
+
+    var rectFillWrap = document.createElement('div');
+    rectFillWrap.style.cssText = 'display:inline-flex;align-items:center;gap:4px;';
+    var fillLbl = document.createElement('span');
+    fillLbl.textContent = 'Výplň';
+    fillLbl.style.cssText = 'font-size:11px;color:#94a3b8;';
+    rectFillWrap.appendChild(fillLbl);
+
+    var rectNoFillBtn = document.createElement('button');
+    rectNoFillBtn.type = 'button';
+    rectNoFillBtn.title = 'Bez výplně';
+    rectNoFillBtn.innerHTML =
+      '<span style="display:block;width:11px;height:1.5px;background:#fb7185;transform:rotate(-45deg);"></span>';
+    rectNoFillBtn.style.cssText =
+      'display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:4px;border:1px solid #475569;background:#1e293b;cursor:pointer;';
+    rectNoFillBtn.addEventListener('click', function () {
+      if (!liveState) return;
+      liveState.activeFillColor = null;
+      if (liveState.selectedId) {
+        for (var i = 0; i < liveState.shapes.length; i++) {
+          if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'rect') {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            liveState.shapes[i].fillColor = null;
+            break;
+          }
+        }
+      }
+      renderLiveOverlayScene();
+    });
+    rectFillWrap.appendChild(rectNoFillBtn);
+
+    LIVE_COLORS.forEach(function (hex) {
+      var fb = document.createElement('button');
+      fb.type = 'button';
+      fb.setAttribute('data-live-fill', hex);
+      fb.title = 'Výplň ' + hex;
+      fb.style.cssText =
+        'width:15px;height:15px;border-radius:4px;border:1px solid #475569;cursor:pointer;background:' +
+        hex +
+        ';';
+      fb.addEventListener('click', function () {
+        if (!liveState) return;
+        var selRect = null;
+        for (var i = 0; i < liveState.shapes.length; i++) {
+          if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'rect') {
+            selRect = liveState.shapes[i];
+            break;
+          }
+        }
+        var baseOp =
+          selRect && typeof selRect.fillOpacity === 'number'
+            ? selRect.fillOpacity
+            : liveState.activeFillOpacity;
+        var nextOp = baseOp > 0 ? baseOp : 0.25;
+        liveState.activeFillColor = hex;
+        liveState.activeFillOpacity = nextOp;
+        if (selRect) {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          selRect.fillColor = hex;
+          selRect.fillOpacity = nextOp;
+        }
+        renderLiveOverlayScene();
+      });
+      rectFillWrap.appendChild(fb);
+    });
+
+    var rectOpacityWrap = document.createElement('div');
+    rectOpacityWrap.style.cssText = 'display:none;align-items:center;gap:4px;margin-left:2px;';
+    var rectOpacityInput = document.createElement('input');
+    rectOpacityInput.type = 'range';
+    rectOpacityInput.min = '5';
+    rectOpacityInput.max = '100';
+    rectOpacityInput.step = '5';
+    rectOpacityInput.value = '25';
+    rectOpacityInput.setAttribute('aria-label', 'Průhlednost výplně');
+    rectOpacityInput.style.cssText = 'width:56px;cursor:pointer;accent-color:#3b82f6;';
+    rectOpacityInput.addEventListener('pointerdown', function () {
+      if (!liveState || !liveState.selectedId) return;
+      for (var i = 0; i < liveState.shapes.length; i++) {
+        if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'rect') {
+          liveState.history.push(cloneShapes(liveState.shapes));
+          break;
+        }
+      }
+    });
+    rectOpacityInput.addEventListener('input', function () {
+      if (!liveState) return;
+      var op = Math.max(0.05, Math.min(1, Number(rectOpacityInput.value) / 100));
+      liveState.activeFillOpacity = op;
+      if (liveState.selectedId) {
+        for (var i = 0; i < liveState.shapes.length; i++) {
+          if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'rect') {
+            liveState.shapes[i].fillOpacity = op;
+            break;
+          }
+        }
+      }
+      renderLiveOverlayScene();
+    });
+    rectOpacityWrap.appendChild(rectOpacityInput);
+
+    var rectOpacityLabel = document.createElement('span');
+    rectOpacityLabel.textContent = '25%';
+    rectOpacityLabel.style.cssText =
+      'font-size:11px;font-family:ui-monospace,monospace;color:#cbd5e1;width:30px;';
+    rectOpacityWrap.appendChild(rectOpacityLabel);
+
+    rectFillWrap.appendChild(rectOpacityWrap);
+    rectStrip.appendChild(rectFillWrap);
+    toolbar.appendChild(rectStrip);
+
+    var blurStrip = document.createElement('div');
+    blurStrip.style.cssText = 'display:none;align-items:center;gap:5px;';
+    var blurSep = document.createElement('div');
+    blurSep.style.cssText = 'width:1px;height:20px;background:#334155;';
+    blurStrip.appendChild(blurSep);
+
+    var blurModeWrap = document.createElement('div');
+    blurModeWrap.style.cssText =
+      'display:inline-flex;align-items:center;gap:2px;background:rgba(30,41,59,0.85);padding:2px;border-radius:7px;border:1px solid #334155;';
+    var blurGaussianBtn = document.createElement('button');
+    blurGaussianBtn.type = 'button';
+    blurGaussianBtn.textContent = 'Rozmazání';
+    blurGaussianBtn.style.cssText =
+      'padding:3px 7px;border-radius:5px;border:none;font-size:11px;font-weight:600;cursor:pointer;';
+    blurGaussianBtn.addEventListener('click', function () {
+      if (!liveState) return;
+      liveState.activeBlurMode = 'gaussian';
+      if (liveState.selectedId) {
+        for (var i = 0; i < liveState.shapes.length; i++) {
+          if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'blur') {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            liveState.shapes[i].blurMode = 'gaussian';
+            break;
+          }
+        }
+      }
+      renderLiveOverlayScene();
+    });
+    blurModeWrap.appendChild(blurGaussianBtn);
+
+    var blurPixelateBtn = document.createElement('button');
+    blurPixelateBtn.type = 'button';
+    blurPixelateBtn.textContent = 'Mozaika';
+    blurPixelateBtn.style.cssText =
+      'padding:3px 7px;border-radius:5px;border:none;font-size:11px;font-weight:600;cursor:pointer;';
+    blurPixelateBtn.addEventListener('click', function () {
+      if (!liveState) return;
+      liveState.activeBlurMode = 'pixelate';
+      if (liveState.selectedId) {
+        for (var i = 0; i < liveState.shapes.length; i++) {
+          if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'blur') {
+            liveState.history.push(cloneShapes(liveState.shapes));
+            liveState.shapes[i].blurMode = 'pixelate';
+            break;
+          }
+        }
+      }
+      renderLiveOverlayScene();
+    });
+    blurModeWrap.appendChild(blurPixelateBtn);
+    blurStrip.appendChild(blurModeWrap);
+
+    LIVE_BLUR_STEPS.forEach(function (stepVal) {
+      var bBtn = document.createElement('button');
+      bBtn.type = 'button';
+      bBtn.setAttribute('data-live-blur-step', String(stepVal));
+      bBtn.textContent = stepVal + 'px';
+      bBtn.style.cssText =
+        'padding:3px 6px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-family:ui-monospace,monospace;font-size:11px;font-weight:600;cursor:pointer;';
+      bBtn.addEventListener('click', function () {
+        if (!liveState) return;
+        liveState.activeBlurRadius = stepVal;
+        if (liveState.selectedId) {
+          for (var i = 0; i < liveState.shapes.length; i++) {
+            if (liveState.shapes[i].id === liveState.selectedId && liveState.shapes[i].type === 'blur') {
+              liveState.history.push(cloneShapes(liveState.shapes));
+              liveState.shapes[i].blurRadius = stepVal;
+              break;
+            }
+          }
+        }
+        renderLiveOverlayScene();
+      });
+      blurStrip.appendChild(bBtn);
+    });
+    toolbar.appendChild(blurStrip);
+
     var sep2 = document.createElement('div');
     sep2.style.cssText = 'width:1px;height:20px;background:#334155;margin:0 2px;';
     toolbar.appendChild(sep2);
@@ -2627,6 +3329,25 @@
       toastTimer: null,
       activeTool: 'textbox',
       activeColor: '#ef4444',
+      activeShapeKind: 'rect',
+      activeFillColor: null,
+      activeFillOpacity: 0.25,
+      activeLineArrowStart: false,
+      activeLineArrowEnd: false,
+      activeBlurRadius: 6,
+      activeBlurMode: 'gaussian',
+      rectStrip: rectStrip,
+      rectLineArrowsWrap: rectLineArrowsWrap,
+      rectArrowStartBtn: rectArrowStartBtn,
+      rectArrowEndBtn: rectArrowEndBtn,
+      rectFillWrap: rectFillWrap,
+      rectNoFillBtn: rectNoFillBtn,
+      rectOpacityWrap: rectOpacityWrap,
+      rectOpacityInput: rectOpacityInput,
+      rectOpacityLabel: rectOpacityLabel,
+      blurStrip: blurStrip,
+      blurGaussianBtn: blurGaussianBtn,
+      blurPixelateBtn: blurPixelateBtn,
       shapes: [],
       history: [],
       draftShape: null,
@@ -2780,8 +3501,19 @@
           height: 1,
         };
         if (liveState.activeTool === 'blur') {
-          liveState.draftShape.blurRadius = 10;
-          liveState.draftShape.blurMode = 'gaussian';
+          liveState.draftShape.blurRadius = liveState.activeBlurRadius || 6;
+          liveState.draftShape.blurMode = liveState.activeBlurMode || 'gaussian';
+        } else if (liveState.activeTool === 'rect') {
+          liveState.draftShape.shapeKind = liveState.activeShapeKind || 'rect';
+          if (liveState.activeShapeKind === 'line') {
+            liveState.draftShape.arrowEndX = pt.x;
+            liveState.draftShape.arrowEndY = pt.y;
+            liveState.draftShape.lineArrowStart = Boolean(liveState.activeLineArrowStart);
+            liveState.draftShape.lineArrowEnd = Boolean(liveState.activeLineArrowEnd);
+          } else {
+            liveState.draftShape.fillColor = liveState.activeFillColor;
+            liveState.draftShape.fillOpacity = liveState.activeFillOpacity;
+          }
         } else if (liveState.activeTool === 'textbox') {
           liveState.draftShape.text = '';
           liveState.draftShape.fontSize = 15;
@@ -2817,7 +3549,7 @@
           scale: 1,
           x: pt.x,
           y: pt.y,
-          radius: 24,
+          radius: 23,
           pinNumber: nextNum,
         };
         liveState.shapes.push(pin);
@@ -2888,9 +3620,11 @@
 
       if (liveState.mode === 'drawing' && liveState.draftShape) {
         var ds = liveState.draftShape;
-        if (ds.type === 'arrow') {
+        if (ds.type === 'arrow' || (ds.type === 'rect' && ds.shapeKind === 'line')) {
           ds.arrowEndX = pt.x;
           ds.arrowEndY = pt.y;
+          ds.width = Math.abs(pt.x - (ds.x || 0));
+          ds.height = Math.abs(pt.y - (ds.y || 0));
         } else if (ds.type === 'blur' || ds.type === 'rect' || ds.type === 'textbox') {
           ds.width = pt.x - (ds.x || 0);
           ds.height = pt.y - (ds.y || 0);
@@ -2906,11 +3640,20 @@
         for (var i = 0; i < liveState.shapes.length; i++) {
           var sh = liveState.shapes[i];
           if (sh.id !== liveState.selectedId) continue;
-          if (sh.type === 'arrow') {
-            sh.x = (orig.x || 0) + dx;
-            sh.y = (orig.y || 0) + dy;
-            sh.arrowEndX = (typeof orig.arrowEndX === 'number' ? orig.arrowEndX : orig.x || 0) + dx;
-            sh.arrowEndY = (typeof orig.arrowEndY === 'number' ? orig.arrowEndY : orig.y || 0) + dy;
+          if (sh.type === 'arrow' || (sh.type === 'rect' && sh.shapeKind === 'line')) {
+            var oPts =
+              sh.type === 'rect'
+                ? getRectLineEndpoints(orig)
+                : {
+                    x1: orig.x || 0,
+                    y1: orig.y || 0,
+                    x2: typeof orig.arrowEndX === 'number' ? orig.arrowEndX : orig.x || 0,
+                    y2: typeof orig.arrowEndY === 'number' ? orig.arrowEndY : orig.y || 0,
+                  };
+            sh.x = oPts.x1 + dx;
+            sh.y = oPts.y1 + dy;
+            sh.arrowEndX = oPts.x2 + dx;
+            sh.arrowEndY = oPts.y2 + dy;
           } else if (sh.type === 'pin' || sh.type === 'textbox') {
             sh.x = (orig.x || 0) + dx;
             sh.y = (orig.y || 0) + dy;
@@ -2938,7 +3681,7 @@
           var rSh = liveState.shapes[rIdx];
           if (rSh.id !== liveState.selectedId) continue;
           if (rSh.type === 'pin') {
-            rSh.radius = Math.round(Math.max(11, Math.min(80, (rOrig.radius || 24) + (dx + dy) / 2)));
+            rSh.radius = Math.round(Math.max(11, Math.min(80, (rOrig.radius || 23) + (dx + dy) / 2)));
           } else {
             var minW = rSh.type === 'textbox' ? 100 : 20;
             var minH = rSh.type === 'textbox' ? 40 : 18;
@@ -2953,9 +3696,15 @@
 
       if (liveState.mode === 'moving_arrow_start' && liveState.selectedId) {
         for (var j = 0; j < liveState.shapes.length; j++) {
-          if (liveState.shapes[j].id === liveState.selectedId) {
-            liveState.shapes[j].x = pt.x;
-            liveState.shapes[j].y = pt.y;
+          var ms = liveState.shapes[j];
+          if (ms.id === liveState.selectedId) {
+            if (ms.type === 'rect' && ms.shapeKind === 'line' && typeof ms.arrowEndX !== 'number') {
+              var mPts = getRectLineEndpoints(ms);
+              ms.arrowEndX = mPts.x2;
+              ms.arrowEndY = mPts.y2;
+            }
+            ms.x = pt.x;
+            ms.y = pt.y;
             break;
           }
         }
@@ -2988,7 +3737,29 @@
         liveState.draftCrop = null;
       } else if (liveState.mode === 'drawing' && liveState.draftShape) {
         var ds = liveState.draftShape;
-        if (ds.type === 'blur' || ds.type === 'rect' || ds.type === 'textbox') {
+        if (ds.type === 'arrow' || (ds.type === 'rect' && ds.shapeKind === 'line')) {
+          var ax1 = ds.x || 0;
+          var ay1 = ds.y || 0;
+          var ax2 = typeof ds.arrowEndX === 'number' ? ds.arrowEndX : ax1;
+          var ay2 = typeof ds.arrowEndY === 'number' ? ds.arrowEndY : ay1;
+          if (Math.hypot(ax2 - ax1, ay2 - ay1) < 8) {
+            if (ds.type === 'rect') {
+              ds.x = ax1;
+              ds.y = ay1;
+              ds.arrowEndX = Math.min(window.innerWidth - 12, ax1 + 96);
+              ds.arrowEndY = ay1;
+            } else {
+              ds.x = Math.max(8, ax1 - 64);
+              ds.y = ay1 + 38;
+              ds.arrowEndX = ax1;
+              ds.arrowEndY = ay1;
+            }
+          }
+          ds.width = Math.abs((ds.arrowEndX || ds.x || 0) - (ds.x || 0));
+          ds.height = Math.abs((ds.arrowEndY || ds.y || 0) - (ds.y || 0));
+          liveState.shapes.push(ds);
+          liveState.selectedId = ds.id;
+        } else if (ds.type === 'blur' || ds.type === 'rect' || ds.type === 'textbox') {
           var rawW = ds.width || 0;
           var rawH = ds.height || 0;
           var isQuickTextClick = ds.type === 'textbox' && Math.abs(rawW) < 18 && Math.abs(rawH) < 18;
@@ -3011,19 +3782,6 @@
             }
             return;
           }
-        } else if (ds.type === 'arrow') {
-          var ax1 = ds.x || 0;
-          var ay1 = ds.y || 0;
-          var ax2 = ds.arrowEndX || ax1;
-          var ay2 = ds.arrowEndY || ay1;
-          if (Math.hypot(ax2 - ax1, ay2 - ay1) < 8) {
-            ds.x = Math.max(8, ax1 - 64);
-            ds.y = ay1 + 38;
-            ds.arrowEndX = ax1;
-            ds.arrowEndY = ay1;
-          }
-          liveState.shapes.push(ds);
-          liveState.selectedId = ds.id;
         } else {
           liveState.shapes.push(ds);
           liveState.selectedId = ds.id;

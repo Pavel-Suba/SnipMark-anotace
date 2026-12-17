@@ -24,14 +24,19 @@ import {
 import {
   AnnotationShape,
   AnnotationTool,
+  BlurStyleMode,
   CropRect,
+  DEFAULT_PIN_RADIUS,
   ExportFormat,
   HostSaveResult,
+  RectShapeKind,
 } from '../types';
 import {
+  convertRectShapeKind,
   drawAnnotationShapesOnContext,
   exportAnnotatedCanvas,
   findShapeAtPoint,
+  getRectLineEndpoints,
   getShapeBoundingBox,
   getTextBoxBlocks,
   getTextBoxPlainText,
@@ -84,7 +89,50 @@ const LIVE_TOOLS: { id: AnnotationTool; label: string; icon: React.ReactNode }[]
 ];
 
 const COLORS = ['#ef4444', '#f97316', '#eab308', '#16a34a', '#2563eb', '#0f172a'];
-const BLUR_STEPS = [6, 10, 16, 24];
+const BLUR_STEPS = [4, 6, 10, 16];
+
+const LIVE_SHAPE_KINDS: { id: RectShapeKind; label: string }[] = [
+  { id: 'rect', label: 'Obdélník' },
+  { id: 'ellipse', label: 'Elipsa' },
+  { id: 'line', label: 'Čára' },
+  { id: 'triangle', label: 'Trojúhelník' },
+  { id: 'star', label: 'Hvězda' },
+];
+
+function renderLiveShapeIcon(kind: RectShapeKind, className = 'w-3.5 h-3.5') {
+  switch (kind) {
+    case 'rect':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" className={className} aria-hidden="true">
+          <rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1" />
+        </svg>
+      );
+    case 'ellipse':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" className={className} aria-hidden="true">
+          <ellipse cx="8" cy="8" rx="5.8" ry="4.6" />
+        </svg>
+      );
+    case 'line':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" className={className} aria-hidden="true">
+          <line x1="2.5" y1="12.5" x2="13.5" y2="3.5" />
+        </svg>
+      );
+    case 'triangle':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" className={className} aria-hidden="true">
+          <polygon points="8,2.4 13.8,13 2.2,13" />
+        </svg>
+      );
+    case 'star':
+      return (
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinejoin="round" className={className} aria-hidden="true">
+          <polygon points="8,1.8 9.9,5.6 14.1,6.2 11,9.1 11.8,13.3 8,11.3 4.2,13.3 5,9.1 1.9,6.2 6.1,5.6" />
+        </svg>
+      );
+  }
+}
 
 type InteractionMode =
   | 'none'
@@ -114,6 +162,13 @@ export default function LivePageOverlay({
 }: LivePageOverlayProps) {
   const [activeTool, setActiveTool] = useState<AnnotationTool>('textbox');
   const [activeColor, setActiveColor] = useState<string>('#ef4444');
+  const [activeShapeKind, setActiveShapeKind] = useState<RectShapeKind>('rect');
+  const [activeFillColor, setActiveFillColor] = useState<string | null>(null);
+  const [activeFillOpacity, setActiveFillOpacity] = useState<number>(0.25);
+  const [activeLineArrowStart, setActiveLineArrowStart] = useState<boolean>(false);
+  const [activeLineArrowEnd, setActiveLineArrowEnd] = useState<boolean>(false);
+  const [activeBlurRadius, setActiveBlurRadius] = useState<number>(6);
+  const [activeBlurMode, setActiveBlurMode] = useState<BlurStyleMode>('gaussian');
   const [shapes, setShapes] = useState<AnnotationShape[]>([]);
   const [draftShape, setDraftShape] = useState<AnnotationShape | null>(null);
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
@@ -644,6 +699,7 @@ export default function LivePageOverlay({
 
     if (activeTool === 'blur' || activeTool === 'rect' || activeTool === 'textbox') {
       setInteractionMode('drawing');
+      const isLine = activeTool === 'rect' && activeShapeKind === 'line';
       setDraftShape({
         id: `live-${activeTool}-${Date.now()}`,
         type: activeTool,
@@ -652,9 +708,26 @@ export default function LivePageOverlay({
         scale: 1,
         x,
         y,
-        width: 1,
-        height: 1,
-        ...(activeTool === 'blur' ? { blurRadius: 10, blurMode: 'gaussian' } : {}),
+        ...(isLine
+          ? {
+              shapeKind: 'line',
+              arrowEndX: x,
+              arrowEndY: y,
+              lineArrowStart: activeLineArrowStart,
+              lineArrowEnd: activeLineArrowEnd,
+            }
+          : {
+              width: 1,
+              height: 1,
+              ...(activeTool === 'rect'
+                ? {
+                    shapeKind: activeShapeKind,
+                    fillColor: activeFillColor,
+                    fillOpacity: activeFillOpacity,
+                  }
+                : {}),
+            }),
+        ...(activeTool === 'blur' ? { blurRadius: activeBlurRadius, blurMode: activeBlurMode } : {}),
         ...(activeTool === 'textbox'
           ? {
               text: '',
@@ -695,7 +768,7 @@ export default function LivePageOverlay({
         scale: 1,
         x,
         y,
-        radius: 24,
+        radius: DEFAULT_PIN_RADIUS,
         pinNumber: nextNum,
       };
       setShapes((prev) => [...prev, pin]);
@@ -750,7 +823,10 @@ export default function LivePageOverlay({
     }
 
     if (interactionMode === 'drawing' && draftShape) {
-      if (draftShape.type === 'arrow') {
+      if (
+        draftShape.type === 'arrow' ||
+        (draftShape.type === 'rect' && draftShape.shapeKind === 'line')
+      ) {
         setDraftShape({ ...draftShape, arrowEndX: x, arrowEndY: y });
       } else if (
         draftShape.type === 'blur' ||
@@ -776,7 +852,7 @@ export default function LivePageOverlay({
       setShapes((prev) =>
         prev.map((sh) => {
           if (sh.id !== selectedShapeId) return sh;
-          if (sh.type === 'arrow') {
+          if (sh.type === 'arrow' || (sh.type === 'rect' && sh.shapeKind === 'line')) {
             return {
               ...sh,
               x: (orig.x ?? 0) + dx,
@@ -815,7 +891,9 @@ export default function LivePageOverlay({
           if (sh.type === 'pin') {
             return {
               ...sh,
-              radius: Math.round(Math.max(11, Math.min(80, (orig.radius ?? 24) + (dx + dy) / 2))),
+              radius: Math.round(
+                Math.max(11, Math.min(80, (orig.radius ?? DEFAULT_PIN_RADIUS) + (dx + dy) / 2))
+              ),
             };
           }
           const minW = sh.type === 'textbox' ? 100 : 20;
@@ -862,7 +940,21 @@ export default function LivePageOverlay({
 
     if (interactionMode === 'drawing' && draftShape) {
       let finalized = draftShape;
-      if (
+      if (draftShape.type === 'rect' && draftShape.shapeKind === 'line') {
+        const x1 = draftShape.x ?? 0;
+        const y1 = draftShape.y ?? 0;
+        const x2 = draftShape.arrowEndX ?? x1;
+        const y2 = draftShape.arrowEndY ?? y1;
+        if (Math.hypot(x2 - x1, y2 - y1) < 8) {
+          finalized = {
+            ...draftShape,
+            x: Math.max(8, x1 - 50),
+            y: y1,
+            arrowEndX: Math.min(layerSize.width - 8, x1 + 50),
+            arrowEndY: y1,
+          };
+        }
+      } else if (
         draftShape.type === 'blur' ||
         draftShape.type === 'rect' ||
         draftShape.type === 'textbox'
@@ -1008,7 +1100,7 @@ export default function LivePageOverlay({
       {/* Živé CSS backdrop-filter vrstvy pod průhledným plátnem */}
       {allBlurShapes.map((blurShape) => {
         const box = getShapeBoundingBox(blurShape);
-        const radius = blurShape.blurRadius ?? 10;
+        const radius = blurShape.blurRadius ?? 6;
         const isPixelate = blurShape.blurMode === 'pixelate';
         return (
           <div
@@ -1084,14 +1176,20 @@ export default function LivePageOverlay({
         />
       )}
 
-      {/* Úchyty pro označenou šipku */}
+      {/* Úchyty pro označenou šipku nebo čáru */}
       {selectedShape &&
-        selectedShape.type === 'arrow' &&
+        (selectedShape.type === 'arrow' ||
+          (selectedShape.type === 'rect' && selectedShape.shapeKind === 'line')) &&
         (() => {
-          const x1 = selectedShape.x ?? 0;
-          const y1 = selectedShape.y ?? 0;
-          const x2 = selectedShape.arrowEndX ?? x1;
-          const y2 = selectedShape.arrowEndY ?? y1;
+          const pts =
+            selectedShape.type === 'rect'
+              ? getRectLineEndpoints(selectedShape)
+              : {
+                  x1: selectedShape.x ?? 0,
+                  y1: selectedShape.y ?? 0,
+                  x2: selectedShape.arrowEndX ?? selectedShape.x ?? 0,
+                  y2: selectedShape.arrowEndY ?? selectedShape.y ?? 0,
+                };
           return (
             <>
               <div
@@ -1101,8 +1199,8 @@ export default function LivePageOverlay({
                   canvasRef.current?.setPointerCapture(e.pointerId);
                   setInteractionMode('moving_arrow_start');
                 }}
-                title="Tažením posunete začátek šipky"
-                style={{ left: x1 - 8, top: y1 - 8 }}
+                title={selectedShape.type === 'arrow' ? 'Tažením posunete začátek šipky' : 'Tažením posunete začátek čáry'}
+                style={{ left: pts.x1 - 8, top: pts.y1 - 8 }}
                 className="absolute z-40 w-4 h-4 rounded-full bg-white border-2 border-slate-900 shadow cursor-grab"
               />
               <div
@@ -1112,19 +1210,19 @@ export default function LivePageOverlay({
                   canvasRef.current?.setPointerCapture(e.pointerId);
                   setInteractionMode('moving_arrow_end');
                 }}
-                title="Tažením namíříte hrot šipky"
-                style={{ left: x2 - 9, top: y2 - 9 }}
+                title={selectedShape.type === 'arrow' ? 'Tažením namíříte hrot šipky' : 'Tažením posunete konec čáry'}
+                style={{ left: pts.x2 - 9, top: pts.y2 - 9 }}
                 className="absolute z-40 w-[18px] h-[18px] rounded-full bg-amber-400 border-2 border-slate-900 shadow cursor-grab"
               />
             </>
           );
         })()}
 
-      {/* Rohový resize úchyt (zvětšení / zmenšení) pro blur, obdélník, textové pole a bod */}
+      {/* Rohový resize úchyt (zvětšení / zmenšení) pro blur, plošný tvar, textové pole a bod */}
       {selectedShape &&
         selectedBox &&
         (selectedShape.type === 'blur' ||
-          selectedShape.type === 'rect' ||
+          (selectedShape.type === 'rect' && selectedShape.shapeKind !== 'line') ||
           selectedShape.type === 'textbox' ||
           selectedShape.type === 'pin') && (
           <div
@@ -1153,7 +1251,7 @@ export default function LivePageOverlay({
         (() => {
           const defX =
             selectedShape.type === 'pin'
-              ? (selectedShape.x ?? 0) + (selectedShape.radius ?? 24) + 14
+              ? (selectedShape.x ?? 0) + (selectedShape.radius ?? DEFAULT_PIN_RADIUS) + 14
               : selectedBox.x + selectedBox.width + 14;
           const defY =
             selectedShape.type === 'pin'
@@ -1187,10 +1285,16 @@ export default function LivePageOverlay({
           data-textbox-floating="true"
           onPointerDown={(e) => e.stopPropagation()}
           style={{
-            left: Math.max(110, Math.min(layerSize.width - 110, selectedBox.x + selectedBox.width / 2)),
+            left: Math.max(
+              selectedShape.type === 'rect' ? 190 : 110,
+              Math.min(
+                layerSize.width - (selectedShape.type === 'rect' ? 190 : 110),
+                selectedBox.x + selectedBox.width / 2
+              )
+            ),
             top:
               selectedBox.y >= 54
-                ? selectedBox.y - 40
+                ? selectedBox.y - 42
                 : Math.min(layerSize.height - 46, selectedBox.y + selectedBox.height + 10),
           }}
           className="absolute z-40 -translate-x-1/2 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-md border border-slate-700 flex items-center gap-1 whitespace-nowrap"
@@ -1220,19 +1324,187 @@ export default function LivePageOverlay({
                 type="button"
                 onClick={() => {
                   pushHistory();
-                  const cur = selectedShape.blurRadius ?? 10;
+                  const cur = selectedShape.blurRadius ?? 6;
                   const idx = BLUR_STEPS.indexOf(cur);
                   const next = BLUR_STEPS[(idx + 1) % BLUR_STEPS.length];
+                  setActiveBlurRadius(next);
                   setShapes((prev) =>
                     prev.map((s) => (s.id === selectedShape.id ? { ...s, blurRadius: next } : s))
                   );
                 }}
                 className="px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums bg-slate-800 hover:bg-slate-700 cursor-pointer"
               >
-                {selectedShape.blurRadius ?? 10}px
+                {selectedShape.blurRadius ?? 6}px
               </button>
             </>
           )}
+
+          {selectedShape.type === 'rect' && (() => {
+            const curKind = selectedShape.shapeKind ?? 'rect';
+            const curFill = selectedShape.fillColor ?? null;
+            const curOpacity = selectedShape.fillOpacity ?? 0.25;
+            return (
+              <>
+                {LIVE_SHAPE_KINDS.map((opt) => (
+                  <button
+                    key={`live-mini-shape-${opt.id}`}
+                    type="button"
+                    title={`Změnit tvar na: ${opt.label}`}
+                    onClick={() => {
+                      pushHistory();
+                      setActiveShapeKind(opt.id);
+                      setShapes((prev) =>
+                        prev.map((s) =>
+                          s.id === selectedShape.id ? convertRectShapeKind(s, opt.id) : s
+                        )
+                      );
+                    }}
+                    className={`p-1 rounded cursor-pointer ${
+                      curKind === opt.id
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {renderLiveShapeIcon(opt.id)}
+                  </button>
+                ))}
+                <div className="h-3.5 w-px bg-slate-700 mx-0.5" />
+                {curKind === 'line' ? (
+                  <>
+                    <button
+                      type="button"
+                      title="Šipka vlevo"
+                      onClick={() => {
+                        pushHistory();
+                        const next = !selectedShape.lineArrowStart;
+                        setActiveLineArrowStart(next);
+                        setShapes((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedShape.id ? { ...s, lineArrowStart: next } : s
+                          )
+                        );
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                        selectedShape.lineArrowStart
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      ←
+                    </button>
+                    <button
+                      type="button"
+                      title="Šipka vpravo"
+                      onClick={() => {
+                        pushHistory();
+                        const next = !selectedShape.lineArrowEnd;
+                        setActiveLineArrowEnd(next);
+                        setShapes((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedShape.id ? { ...s, lineArrowEnd: next } : s
+                          )
+                        );
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                        selectedShape.lineArrowEnd
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      →
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      title="Bez výplně"
+                      onClick={() => {
+                        pushHistory();
+                        setActiveFillColor(null);
+                        setShapes((prev) =>
+                          prev.map((s) =>
+                            s.id === selectedShape.id ? { ...s, fillColor: null } : s
+                          )
+                        );
+                      }}
+                      className={`w-4 h-4 rounded-xs border flex items-center justify-center cursor-pointer ${
+                        !curFill ? 'border-white bg-slate-700' : 'border-slate-600 bg-slate-800'
+                      }`}
+                    >
+                      <span className="block w-3 h-[1.5px] bg-rose-400 -rotate-45" />
+                    </button>
+                    {COLORS.map((hex) => (
+                      <button
+                        key={`live-mini-fill-${hex}`}
+                        type="button"
+                        title={`Výplň ${hex}`}
+                        onClick={() => {
+                          pushHistory();
+                          const nextOp = curOpacity > 0 ? curOpacity : 0.25;
+                          setActiveFillColor(hex);
+                          setActiveFillOpacity(nextOp);
+                          setShapes((prev) =>
+                            prev.map((s) =>
+                              s.id === selectedShape.id
+                                ? { ...s, fillColor: hex, fillOpacity: nextOp }
+                                : s
+                            )
+                          );
+                        }}
+                        style={{ backgroundColor: hex }}
+                        className={`w-3.5 h-3.5 rounded-xs border cursor-pointer ${
+                          curFill === hex ? 'border-white ring-1 ring-blue-400' : 'border-slate-600'
+                        }`}
+                      />
+                    ))}
+                    {curFill && (
+                      <div className="flex items-center gap-0.5 ml-0.5">
+                        <button
+                          type="button"
+                          title="Snížit krytí výplně"
+                          onClick={() => {
+                            pushHistory();
+                            const nextOp = Math.max(0.1, Math.round((curOpacity - 0.15) * 100) / 100);
+                            setActiveFillOpacity(nextOp);
+                            setShapes((prev) =>
+                              prev.map((s) =>
+                                s.id === selectedShape.id ? { ...s, fillOpacity: nextOp } : s
+                              )
+                            );
+                          }}
+                          className="p-0.5 hover:bg-slate-800 rounded cursor-pointer"
+                        >
+                          <Minus className="w-2.5 h-2.5" />
+                        </button>
+                        <span className="text-[10px] font-mono tabular-nums">
+                          {Math.round(curOpacity * 100)}%
+                        </span>
+                        <button
+                          type="button"
+                          title="Zvýšit krytí výplně"
+                          onClick={() => {
+                            pushHistory();
+                            const nextOp = Math.min(1, Math.round((curOpacity + 0.15) * 100) / 100);
+                            setActiveFillOpacity(nextOp);
+                            setShapes((prev) =>
+                              prev.map((s) =>
+                                s.id === selectedShape.id ? { ...s, fillOpacity: nextOp } : s
+                              )
+                            );
+                          }}
+                          className="p-0.5 hover:bg-slate-800 rounded cursor-pointer"
+                        >
+                          <Plus className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+                <div className="h-3.5 w-px bg-slate-700 mx-0.5" />
+              </>
+            );
+          })()}
 
           {(selectedShape.type === 'arrow' ||
             selectedShape.type === 'rect' ||
@@ -1300,7 +1572,7 @@ export default function LivePageOverlay({
                   setShapes((prev) =>
                     prev.map((s) =>
                       s.id === selectedShape.id
-                        ? { ...s, radius: Math.max(11, (s.radius ?? 24) - 2) }
+                        ? { ...s, radius: Math.max(11, (s.radius ?? DEFAULT_PIN_RADIUS) - 2) }
                         : s
                     )
                   );
@@ -1311,7 +1583,7 @@ export default function LivePageOverlay({
                 <Minus className="w-3 h-3" />
               </button>
               <span className="text-[11px] font-mono tabular-nums px-1">
-                {Math.round((selectedShape.radius ?? 24) * 2)}px
+                {Math.round((selectedShape.radius ?? DEFAULT_PIN_RADIUS) * 2)}px
               </span>
               <button
                 type="button"
@@ -1320,7 +1592,7 @@ export default function LivePageOverlay({
                   setShapes((prev) =>
                     prev.map((s) =>
                       s.id === selectedShape.id
-                        ? { ...s, radius: Math.min(80, (s.radius ?? 24) + 2) }
+                        ? { ...s, radius: Math.min(80, (s.radius ?? DEFAULT_PIN_RADIUS) + 2) }
                         : s
                     )
                   );
@@ -1497,15 +1769,273 @@ export default function LivePageOverlay({
             <button
               key={hex}
               type="button"
-              onClick={() => setActiveColor(hex)}
+              onClick={() => {
+                setActiveColor(hex);
+                if (selectedShape && selectedShape.type !== 'blur') {
+                  pushHistory();
+                  setShapes((prev) =>
+                    prev.map((s) => (s.id === selectedShape.id ? { ...s, color: hex } : s))
+                  );
+                }
+              }}
               className={`w-5 h-5 rounded-md border cursor-pointer ${
-                activeColor === hex ? 'border-white ring-2 ring-blue-500' : 'border-slate-600'
+                (selectedShape && selectedShape.type !== 'blur'
+                  ? selectedShape.color
+                  : activeColor) === hex
+                  ? 'border-white ring-2 ring-blue-500'
+                  : 'border-slate-600'
               }`}
               style={{ backgroundColor: hex }}
               aria-label={`Barva ${hex}`}
             />
           ))}
         </div>
+
+        {(activeTool === 'rect' || selectedShape?.type === 'rect') && (() => {
+          const selRect = selectedShape?.type === 'rect' ? selectedShape : null;
+          const curKind = selRect ? selRect.shapeKind ?? 'rect' : activeShapeKind;
+          const curFill = selRect ? selRect.fillColor ?? null : activeFillColor;
+          const curOpacity = selRect ? selRect.fillOpacity ?? 0.25 : activeFillOpacity;
+          const curArrowStart = selRect ? Boolean(selRect.lineArrowStart) : activeLineArrowStart;
+          const curArrowEnd = selRect ? Boolean(selRect.lineArrowEnd) : activeLineArrowEnd;
+          return (
+            <>
+              <div className="h-5 w-px bg-slate-700" />
+              <div className="flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700">
+                {LIVE_SHAPE_KINDS.map((opt) => (
+                  <button
+                    key={`live-tb-shape-${opt.id}`}
+                    type="button"
+                    title={opt.label}
+                    onClick={() => {
+                      setActiveShapeKind(opt.id);
+                      if (selRect) {
+                        pushHistory();
+                        setShapes((prev) =>
+                          prev.map((s) =>
+                            s.id === selRect.id ? convertRectShapeKind(s, opt.id) : s
+                          )
+                        );
+                      }
+                    }}
+                    className={`p-1 rounded cursor-pointer ${
+                      curKind === opt.id
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-300 hover:bg-slate-700 hover:text-white'
+                    }`}
+                  >
+                    {renderLiveShapeIcon(opt.id)}
+                  </button>
+                ))}
+              </div>
+              {curKind === 'line' ? (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    title="Šipka vlevo"
+                    onClick={() => {
+                      const next = !curArrowStart;
+                      setActiveLineArrowStart(next);
+                      if (selRect) {
+                        pushHistory();
+                        setShapes((prev) =>
+                          prev.map((s) =>
+                            s.id === selRect.id ? { ...s, lineArrowStart: next } : s
+                          )
+                        );
+                      }
+                    }}
+                    className={`px-1.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer ${
+                      curArrowStart
+                        ? 'bg-blue-600 text-white border-blue-500'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    ←
+                  </button>
+                  <button
+                    type="button"
+                    title="Šipka vpravo"
+                    onClick={() => {
+                      const next = !curArrowEnd;
+                      setActiveLineArrowEnd(next);
+                      if (selRect) {
+                        pushHistory();
+                        setShapes((prev) =>
+                          prev.map((s) =>
+                            s.id === selRect.id ? { ...s, lineArrowEnd: next } : s
+                          )
+                        );
+                      }
+                    }}
+                    className={`px-1.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer ${
+                      curArrowEnd
+                        ? 'bg-blue-600 text-white border-blue-500'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    →
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1">
+                  <span className="text-[11px] text-slate-400">Výplň</span>
+                  <button
+                    type="button"
+                    title="Bez výplně"
+                    onClick={() => {
+                      setActiveFillColor(null);
+                      if (selRect) {
+                        pushHistory();
+                        setShapes((prev) =>
+                          prev.map((s) =>
+                            s.id === selRect.id ? { ...s, fillColor: null } : s
+                          )
+                        );
+                      }
+                    }}
+                    className={`w-4 h-4 rounded-xs border flex items-center justify-center cursor-pointer ${
+                      !curFill ? 'border-white bg-slate-700' : 'border-slate-600 bg-slate-800'
+                    }`}
+                  >
+                    <span className="block w-3 h-[1.5px] bg-rose-400 -rotate-45" />
+                  </button>
+                  {COLORS.map((hex) => (
+                    <button
+                      key={`live-tb-fill-${hex}`}
+                      type="button"
+                      title={`Výplň ${hex}`}
+                      onClick={() => {
+                        const nextOp = curOpacity > 0 ? curOpacity : 0.25;
+                        setActiveFillColor(hex);
+                        setActiveFillOpacity(nextOp);
+                        if (selRect) {
+                          pushHistory();
+                          setShapes((prev) =>
+                            prev.map((s) =>
+                              s.id === selRect.id
+                                ? { ...s, fillColor: hex, fillOpacity: nextOp }
+                                : s
+                            )
+                          );
+                        }
+                      }}
+                      style={{ backgroundColor: hex }}
+                      className={`w-4 h-4 rounded-xs border cursor-pointer ${
+                        curFill === hex ? 'border-white ring-1 ring-blue-400' : 'border-slate-600'
+                      }`}
+                    />
+                  ))}
+                  {curFill && (
+                    <div className="flex items-center gap-1 ml-0.5">
+                      <input
+                        type="range"
+                        min={5}
+                        max={100}
+                        step={5}
+                        aria-label="Průhlednost výplně"
+                        value={Math.round(curOpacity * 100)}
+                        onPointerDown={() => {
+                          if (selRect) pushHistory();
+                        }}
+                        onChange={(e) => {
+                          const op = Math.max(0.05, Math.min(1, Number(e.target.value) / 100));
+                          setActiveFillOpacity(op);
+                          if (selRect) {
+                            setShapes((prev) =>
+                              prev.map((s) =>
+                                s.id === selRect.id ? { ...s, fillOpacity: op } : s
+                              )
+                            );
+                          }
+                        }}
+                        className="w-14 accent-blue-500 cursor-pointer"
+                      />
+                      <span className="text-[11px] font-mono tabular-nums text-slate-300 w-8">
+                        {Math.round(curOpacity * 100)}%
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          );
+        })()}
+
+        {(activeTool === 'blur' || selectedShape?.type === 'blur') && (() => {
+          const selBlur = selectedShape?.type === 'blur' ? selectedShape : null;
+          const curMode = selBlur ? selBlur.blurMode ?? 'gaussian' : activeBlurMode;
+          const curRadius = selBlur ? selBlur.blurRadius ?? 6 : activeBlurRadius;
+          return (
+            <>
+              <div className="h-5 w-px bg-slate-700" />
+              <div className="flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveBlurMode('gaussian');
+                    if (selBlur) {
+                      pushHistory();
+                      setShapes((prev) =>
+                        prev.map((s) => (s.id === selBlur.id ? { ...s, blurMode: 'gaussian' } : s))
+                      );
+                    }
+                  }}
+                  className={`px-2 py-1 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                    curMode === 'gaussian'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-300 hover:bg-slate-700 hover:text-white'
+                  }`}
+                >
+                  Rozmazání
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveBlurMode('pixelate');
+                    if (selBlur) {
+                      pushHistory();
+                      setShapes((prev) =>
+                        prev.map((s) => (s.id === selBlur.id ? { ...s, blurMode: 'pixelate' } : s))
+                      );
+                    }
+                  }}
+                  className={`px-2 py-1 text-[11px] font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                    curMode === 'pixelate'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-300 hover:bg-slate-700 hover:text-white'
+                  }`}
+                >
+                  Mozaika
+                </button>
+              </div>
+              <div className="flex items-center gap-1">
+                {BLUR_STEPS.map((step) => (
+                  <button
+                    key={`live-tb-blur-${step}`}
+                    type="button"
+                    onClick={() => {
+                      setActiveBlurRadius(step);
+                      if (selBlur) {
+                        pushHistory();
+                        setShapes((prev) =>
+                          prev.map((s) => (s.id === selBlur.id ? { ...s, blurRadius: step } : s))
+                        );
+                      }
+                    }}
+                    className={`px-1.5 py-1 text-[11px] font-mono tabular-nums rounded-md border cursor-pointer ${
+                      curRadius === step
+                        ? 'bg-blue-600 text-white border-blue-500'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    {step}px
+                  </button>
+                ))}
+              </div>
+            </>
+          );
+        })()}
 
         <div className="h-5 w-px bg-slate-700" />
 

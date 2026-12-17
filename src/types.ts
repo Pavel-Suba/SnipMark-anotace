@@ -12,6 +12,10 @@ export type AnnotationTool =
 
 export type BlurStyleMode = 'gaussian' | 'pixelate';
 
+export type RectShapeKind = 'rect' | 'ellipse' | 'line' | 'triangle' | 'star';
+
+export const DEFAULT_PIN_RADIUS = 23;
+
 export interface AnnotationPoint {
   x: number;
   y: number;
@@ -44,17 +48,22 @@ export interface AnnotationShape {
   scale?: number;
   // Volná kresba (pen / highlighter)
   points?: AnnotationPoint[];
-  // Obdélník (rect), textové pole (textbox) a rozmazání (blur)
+  // Tvar (rect: obdélník / elipsa / čára / trojúhelník / hvězda), textové pole (textbox) a rozmazání (blur)
   x?: number;
   y?: number;
   width?: number;
   height?: number;
+  shapeKind?: RectShapeKind;
+  fillColor?: string | null;
+  fillOpacity?: number;
+  lineArrowStart?: boolean;
+  lineArrowEnd?: boolean;
   blurRadius?: number;
   blurMode?: BlurStyleMode;
   text?: string;
   blocks?: TextBoxBlock[];
   fontSize?: number;
-  // Šipka (arrow) využívá x, y jako začátek a arrowEndX, arrowEndY jako hrot
+  // Šipka (arrow) a čára (line) využívá x, y jako začátek a arrowEndX, arrowEndY jako konec
   // Číslovač (pin — kolečko s číslem a volitelným směrovým ukazatelem)
   pinNumber?: number;
   radius?: number;
