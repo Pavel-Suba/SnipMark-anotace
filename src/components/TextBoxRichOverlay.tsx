@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   ClipboardPaste,
   Crop,
   ImagePlus,
+  Mic,
+  MicOff,
   Pencil,
   RotateCcw,
   Trash2,
@@ -159,11 +161,86 @@ export function removeImageFromBlocks(currentBlocks: TextBoxBlock[]): TextBoxBlo
   ];
 }
 
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  readonly isFinal: boolean;
+  readonly length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionResultListLike {
+  readonly length: number;
+  [index: number]: SpeechRecognitionResultLike;
+}
+
+interface SpeechRecognitionEventLike {
+  readonly resultIndex: number;
+  readonly results: SpeechRecognitionResultListLike;
+}
+
+interface SpeechRecognitionErrorEventLike {
+  readonly error: string;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionConstructor;
+    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+function insertTranscriptAtSelection(
+  currentText: string,
+  transcript: string,
+  selectionStart: number,
+  selectionEnd: number
+): { nextText: string; nextCursor: number } {
+  const cleaned = transcript.trim();
+  if (!cleaned) {
+    return { nextText: currentText, nextCursor: selectionEnd };
+  }
+  const safeStart = Math.max(0, Math.min(currentText.length, selectionStart));
+  const safeEnd = Math.max(safeStart, Math.min(currentText.length, selectionEnd));
+  const before = currentText.slice(0, safeStart);
+  const after = currentText.slice(safeEnd);
+  const startsWithPunctuation = /^[.,!?;:)\]]/.test(cleaned);
+  const needsLeadingSpace =
+    before.length > 0 && !/\s$/.test(before) && !startsWithPunctuation;
+  const needsTrailingSpace =
+    after.length > 0 && !/^\s/.test(after) && !/^[.,!?;:)\]]/.test(after);
+  const inserted = `${needsLeadingSpace ? ' ' : ''}${cleaned}${needsTrailingSpace ? ' ' : ''}`;
+  const nextText = `${before}${inserted}${after}`;
+  const nextCursor = before.length + (needsLeadingSpace ? 1 : 0) + cleaned.length;
+  return { nextText, nextCursor };
+}
+
 function AutoResizeTextarea({
   value,
   placeholder,
   autoFocus,
   fontSize,
+  reserveMicSpace = false,
+  registerTextarea,
+  onCursorChange,
   onChange,
   onPasteImage,
   onRightClick,
@@ -172,11 +249,18 @@ function AutoResizeTextarea({
   placeholder?: string;
   autoFocus?: boolean;
   fontSize: number;
+  reserveMicSpace?: boolean;
+  registerTextarea?: (el: HTMLTextAreaElement | null) => void;
+  onCursorChange?: (selectionStart: number, selectionEnd: number) => void;
   onChange: (nextVal: string) => void;
   onPasteImage: (file: File, cursorOffset: number) => void;
   onRightClick: (clientX: number, clientY: number, cursorOffset: number) => void;
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
+
+  const reportCursor = (el: HTMLTextAreaElement) => {
+    onCursorChange?.(el.selectionStart ?? el.value.length, el.selectionEnd ?? el.value.length);
+  };
 
   useEffect(() => {
     const el = ref.current;
@@ -193,12 +277,22 @@ function AutoResizeTextarea({
 
   return (
     <textarea
-      ref={ref}
+      ref={(node) => {
+        ref.current = node;
+        registerTextarea?.(node);
+      }}
       autoFocus={autoFocus}
       rows={1}
       value={value}
       placeholder={placeholder}
-      onChange={(e) => onChange(e.target.value)}
+      onFocus={(e) => reportCursor(e.currentTarget)}
+      onClick={(e) => reportCursor(e.currentTarget)}
+      onKeyUp={(e) => reportCursor(e.currentTarget)}
+      onSelect={(e) => reportCursor(e.currentTarget)}
+      onChange={(e) => {
+        onChange(e.target.value);
+        reportCursor(e.currentTarget);
+      }}
       onPaste={(e) => {
         const items = e.clipboardData?.items;
         if (!items) return;
@@ -227,6 +321,7 @@ function AutoResizeTextarea({
         fontSize,
         lineHeight: 1.35,
         fontFamily: '"DM Sans", system-ui, -apple-system, sans-serif',
+        ...(reserveMicSpace ? { paddingRight: 30 } : {}),
       }}
       className="block w-full p-0 bg-transparent text-slate-900 font-semibold border-0 focus:outline-none resize-none overflow-hidden placeholder:text-slate-400 placeholder:font-normal"
     />
@@ -314,11 +409,32 @@ export function TextBoxInlineEditor({
   onClose,
 }: TextBoxInlineEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const textareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const box = getShapeBoundingBox(shape);
   const rawBlocks = getTextBoxBlocks(shape);
   const imageBlock = getTextBoxImageBlock(shape);
   const blocks = imageBlock ? ensureTextSlotsAroundImage(rawBlocks) : rawBlocks;
   const fontSize = Math.max(10, Math.round((shape.fontSize ?? 15) * zoom));
+
+  const isSpeechSupported = getSpeechRecognitionCtor() !== null;
+  const [isListening, setIsListening] = useState(false);
+  const [interimText, setInterimText] = useState('');
+  const [speechError, setSpeechError] = useState<string | null>(null);
+
+  const blocksRef = useRef<TextBoxBlock[]>(blocks);
+  const onUpdateShapeRef = useRef(onUpdateShape);
+  const activeBlockIdRef = useRef<string | null>(
+    blocks.find((b) => b.kind === 'text')?.id ?? null
+  );
+  const selectionRef = useRef<{ start: number; end: number } | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const shouldListenRef = useRef(false);
+  const restartTimerRef = useRef<number | null>(null);
+  const quickFailCountRef = useRef(0);
+  const lastStartAtRef = useRef(0);
+
+  blocksRef.current = blocks;
+  onUpdateShapeRef.current = onUpdateShape;
 
   // Zavření editoru kliknutím vedle (zachycení ve fázi capture, ale ignoruje vlastní kontextové menu / modál / mini-lištu)
   useEffect(() => {
@@ -334,12 +450,44 @@ export function TextBoxInlineEditor({
     return () => window.removeEventListener('pointerdown', handlePointerDown, true);
   }, [isCropModalOpen, isContextMenuOpen, onClose]);
 
+  const stopDictation = useCallback((abort = false) => {
+    shouldListenRef.current = false;
+    quickFailCountRef.current = 0;
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        if (abort) rec.abort();
+        else rec.stop();
+      } catch {
+        // Ignorujeme chybu při ukončení již zastavené instance
+      }
+    }
+    setIsListening(false);
+    setInterimText('');
+  }, []);
+
+  // Úklid aktivního mikrofonu při zavření nebo odmontování editoru
+  useEffect(() => {
+    return () => {
+      stopDictation(true);
+    };
+  }, [stopDictation]);
+
   const applyBlocks = (
     nextBlocks: TextBoxBlock[],
     pushHistory = false,
     extraPatch?: Partial<AnnotationShape>
   ) => {
-    onUpdateShape(
+    blocksRef.current = nextBlocks;
+    onUpdateShapeRef.current(
       {
         blocks: nextBlocks,
         text: getTextBoxPlainText(nextBlocks),
@@ -347,6 +495,159 @@ export function TextBoxInlineEditor({
       },
       pushHistory
     );
+  };
+
+  const insertDictatedTranscript = useCallback((transcript: string) => {
+    const currentBlocks = blocksRef.current;
+    const textBlocks = currentBlocks.filter((b): b is TextBoxTextBlock => b.kind === 'text');
+    if (textBlocks.length === 0) return;
+
+    const targetBlock =
+      textBlocks.find((b) => b.id === activeBlockIdRef.current) ?? textBlocks[0];
+    const el = textareaRefs.current[targetBlock.id];
+    const selStart =
+      el && document.activeElement === el
+        ? el.selectionStart ?? targetBlock.text.length
+        : selectionRef.current?.start ?? targetBlock.text.length;
+    const selEnd =
+      el && document.activeElement === el
+        ? el.selectionEnd ?? selStart
+        : selectionRef.current?.end ?? selStart;
+
+    const { nextText, nextCursor } = insertTranscriptAtSelection(
+      targetBlock.text,
+      transcript,
+      selStart,
+      selEnd
+    );
+    if (nextText === targetBlock.text) return;
+
+    activeBlockIdRef.current = targetBlock.id;
+    selectionRef.current = { start: nextCursor, end: nextCursor };
+
+    const nextBlocks = currentBlocks.map((b) =>
+      b.id === targetBlock.id && b.kind === 'text' ? { ...b, text: nextText } : b
+    );
+    applyBlocks(nextBlocks, true);
+
+    requestAnimationFrame(() => {
+      const targetEl = textareaRefs.current[targetBlock.id];
+      if (targetEl && document.activeElement === targetEl) {
+        targetEl.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }, []);
+
+  const startRecognitionInstance = useCallback(() => {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      shouldListenRef.current = false;
+      setIsListening(false);
+      setSpeechError('Váš prohlížeč nepodporuje hlasové diktování (Web Speech API).');
+      return;
+    }
+
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+
+    const rec = new Ctor();
+    rec.lang = 'cs-CZ';
+    rec.continuous = true;
+    rec.interimResults = true;
+    recognitionRef.current = rec;
+    lastStartAtRef.current = Date.now();
+
+    rec.onresult = (event) => {
+      quickFailCountRef.current = 0;
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        const piece = result[0]?.transcript ?? '';
+        if (!piece) continue;
+        if (result.isFinal) {
+          insertDictatedTranscript(piece);
+        } else {
+          interim += piece;
+        }
+      }
+      setInterimText(interim.trim());
+    };
+
+    rec.onerror = (event) => {
+      if (event.error === 'no-speech' || event.error === 'aborted') {
+        return;
+      }
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setSpeechError('Přístup k mikrofonu byl zamítnut. Povolte mikrofon v prohlížeči.');
+        stopDictation(true);
+        return;
+      }
+      if (event.error === 'audio-capture') {
+        setSpeechError('Mikrofon nebyl nalezen nebo je obsazen jinou aplikací.');
+        stopDictation(true);
+        return;
+      }
+      if (event.error === 'network') {
+        setSpeechError('Chyba sítě při rozpoznávání řeči.');
+        stopDictation(true);
+        return;
+      }
+      setSpeechError('Diktování bylo přerušeno chybou rozpoznávání řeči.');
+      stopDictation(true);
+    };
+
+    rec.onend = () => {
+      if (recognitionRef.current === rec) {
+        recognitionRef.current = null;
+      }
+      setInterimText('');
+      if (!shouldListenRef.current) {
+        setIsListening(false);
+        return;
+      }
+      const elapsed = Date.now() - lastStartAtRef.current;
+      if (elapsed < 350) {
+        quickFailCountRef.current += 1;
+      } else {
+        quickFailCountRef.current = 0;
+      }
+      if (quickFailCountRef.current >= 3) {
+        shouldListenRef.current = false;
+        setIsListening(false);
+        setSpeechError('Nepodařilo se udržet aktivní diktování. Zkuste to znovu.');
+        return;
+      }
+      const delay = quickFailCountRef.current > 0 ? 400 : 180;
+      restartTimerRef.current = window.setTimeout(() => {
+        restartTimerRef.current = null;
+        if (shouldListenRef.current) {
+          startRecognitionInstance();
+        }
+      }, delay);
+    };
+
+    try {
+      rec.start();
+      setIsListening(true);
+    } catch {
+      shouldListenRef.current = false;
+      recognitionRef.current = null;
+      setIsListening(false);
+      setSpeechError('Diktování se nepodařilo spustit.');
+    }
+  }, [insertDictatedTranscript, stopDictation]);
+
+  const handleToggleDictation = () => {
+    if (shouldListenRef.current || isListening) {
+      stopDictation(false);
+      return;
+    }
+    setSpeechError(null);
+    shouldListenRef.current = true;
+    quickFailCountRef.current = 0;
+    startRecognitionInstance();
   };
 
   const handleTextChange = (blockId: string, nextText: string) => {
@@ -401,7 +702,7 @@ export function TextBoxInlineEditor({
   const padX = Math.max(6, Math.round(10 * zoom));
   const padY = Math.max(5, Math.round(8 * zoom));
 
-  // Při psaní nebo změně písma automaticky rozšiřuje výšku boxu tak, aby plátno po zavření text neořízlo
+  // Při psaní, změně písma nebo zobrazení diktování automaticky rozšiřuje výšku boxu
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       const container = containerRef.current;
@@ -415,7 +716,7 @@ export function TextBoxInlineEditor({
     });
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shape.text, shape.blocks, shape.fontSize, zoom, borderPx]);
+  }, [shape.text, shape.blocks, shape.fontSize, zoom, borderPx, isListening, interimText, speechError]);
 
   return (
     <div
@@ -438,6 +739,42 @@ export function TextBoxInlineEditor({
       }}
       className="absolute z-30 bg-white rounded-[6px] shadow-md flex flex-col gap-1.5 overflow-y-auto max-h-[420px]"
     >
+      <button
+        type="button"
+        disabled={!isSpeechSupported}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.stopPropagation();
+          handleToggleDictation();
+        }}
+        title={
+          !isSpeechSupported
+            ? 'Váš prohlížeč nepodporuje hlasové diktování (Web Speech API).'
+            : isListening
+            ? 'Zastavit diktování'
+            : 'Diktovat hlasem (cs-CZ)'
+        }
+        aria-label={isListening ? 'Zastavit diktování' : 'Diktovat hlasem'}
+        aria-pressed={isListening}
+        className={`absolute top-1.5 right-1.5 z-10 w-6 h-6 rounded-md flex items-center justify-center transition-colors ${
+          !isSpeechSupported
+            ? 'bg-slate-100 text-slate-300 cursor-not-allowed'
+            : isListening
+            ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-xs cursor-pointer'
+            : 'bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900 cursor-pointer'
+        }`}
+      >
+        {isListening ? (
+          <>
+            <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-rose-400 animate-ping" />
+            <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-rose-500 border border-white" />
+            <MicOff className="w-3.5 h-3.5" />
+          </>
+        ) : (
+          <Mic className="w-3.5 h-3.5" />
+        )}
+      </button>
+
       {blocks.map((block, idx) => {
         if (block.kind === 'text') {
           const isOnlyText = !imageBlock && idx === 0;
@@ -453,6 +790,14 @@ export function TextBoxInlineEditor({
               placeholder={placeholder}
               autoFocus={idx === 0}
               fontSize={fontSize}
+              reserveMicSpace={idx === 0}
+              registerTextarea={(el) => {
+                textareaRefs.current[block.id] = el;
+              }}
+              onCursorChange={(start, end) => {
+                activeBlockIdRef.current = block.id;
+                selectionRef.current = { start, end };
+              }}
               onChange={(val) => handleTextChange(block.id, val)}
               onPasteImage={(file, cursorOffset) =>
                 onPasteImageIntoBlock(file, block.id, cursorOffset)
@@ -499,6 +844,35 @@ export function TextBoxInlineEditor({
           </div>
         );
       })}
+      {(isListening || interimText) && (
+        <div className="border-t border-slate-100 pt-1 flex items-center gap-1.5 text-[11px] leading-snug text-slate-500">
+          <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+          <span className="italic truncate">
+            {interimText || 'Poslouchám (cs-CZ)...'}
+          </span>
+        </div>
+      )}
+
+      {speechError && (
+        <div
+          role="alert"
+          className="rounded bg-rose-50 border border-rose-200 px-1.5 py-1 text-[11px] leading-snug text-rose-700 flex items-start justify-between gap-1.5"
+        >
+          <span>{speechError}</span>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSpeechError(null);
+            }}
+            aria-label="Zavřít upozornění"
+            className="text-rose-500 hover:text-rose-800 shrink-0 cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -1105,9 +1105,6 @@ export default function AnnotationEditor({
               ...sh,
               x: (orig.x ?? 0) + dx,
               y: (orig.y ?? 0) + dy,
-              ...(typeof orig.arrowEndX === 'number' && typeof orig.arrowEndY === 'number'
-                ? { arrowEndX: orig.arrowEndX + dx, arrowEndY: orig.arrowEndY + dy }
-                : {}),
             };
           }
           if (sh.type === 'pen' || sh.type === 'highlighter') {
