@@ -750,7 +750,7 @@ fn spawn_windows_input_fx_watcher(app: AppHandle, stop_flag: Arc<AtomicBool>) {
                 let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
                 let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
 
-                let mut emit_key = |key_name: &str| {
+                let emit_key = |key_name: &str| {
                     let mut parts: Vec<&str> = Vec::new();
                     if ctrl {
                         parts.push("Ctrl");
@@ -963,7 +963,7 @@ fn emit_video_status(app: &AppHandle, status: &DesktopVideoStatus) {
     if let Some(video_state) = app.try_state::<AppVideoState>() {
         if let Ok(mut guard) = video_state.last_status.lock() {
             *guard = status.clone();
-        }
+        };
     }
     let _ = app.emit("snipmark://video-status", status);
 }
@@ -1052,7 +1052,7 @@ pub fn start_video_recording_workflow(
         let state = app.state::<AppVideoState>();
         if let Ok(mut guard) = state.active.lock() {
             *guard = Some(active_arc.clone());
-        }
+        };
     }
 
     emit_video_status(&app, &initial_status);
@@ -1159,8 +1159,9 @@ pub fn start_video_recording_workflow(
 
 pub fn get_current_video_status(app: &AppHandle) -> DesktopVideoStatus {
     if let Some(state) = app.try_state::<AppVideoState>() {
-        if let Ok(guard) = state.last_status.lock() {
-            return guard.clone();
+        let cloned = state.last_status.lock().ok().map(|guard| guard.clone());
+        if let Some(status) = cloned {
+            return status;
         }
     }
     DesktopVideoStatus::default()
@@ -1265,7 +1266,7 @@ pub fn handle_video_control_command(
                 let state = app.state::<AppVideoState>();
                 if let Ok(mut guard) = state.active.lock() {
                     *guard = None;
-                }
+                };
             }
             let (temp_dir, main_was_visible) = {
                 let mut rec = active_arc
@@ -1288,7 +1289,7 @@ pub fn handle_video_control_command(
                 let state = app.state::<AppVideoState>();
                 if let Ok(mut guard) = state.active.lock() {
                     *guard = None;
-                }
+                };
             }
 
             let app_clone = app.clone();
@@ -1385,7 +1386,7 @@ pub fn handle_video_control_command(
                 if let Some(video_state) = app_clone.try_state::<AppVideoState>() {
                     if let Ok(mut dims) = video_state.last_video_dims.lock() {
                         *dims = (width, height);
-                    }
+                    };
                 }
 
                 match register_video_for_playback(&app_clone, final_path.clone()) {
@@ -1461,10 +1462,12 @@ pub fn export_desktop_video_internal(
         },
     );
 
-    let (vid_w, vid_h) = app
-        .try_state::<AppVideoState>()
-        .and_then(|s| s.last_video_dims.lock().ok().map(|d| *d))
-        .unwrap_or((1920, 1080));
+    let (vid_w, vid_h) = if let Some(s) = app.try_state::<AppVideoState>() {
+        let dims = s.last_video_dims.lock().ok().map(|d| *d);
+        dims.unwrap_or((1920, 1080))
+    } else {
+        (1920, 1080)
+    };
 
     let safe_start = req.trim_start.max(0.0);
     let safe_end = req.trim_end.max(safe_start + 0.1);

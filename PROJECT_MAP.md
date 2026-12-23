@@ -2,8 +2,11 @@
 
 Tento soubor slouží jako přesná mapa architektury aplikace pro rychlé a úsporné úpravy kódu.
 
+> **Povinné před každou úpravou `src-tauri/` nebo CI workflow:** přečti a dodrž [`/BUILD_RULES.md`](/BUILD_RULES.md) (pravidla proti chybám Rust/Tauri/NSIS buildu na GitHub Actions).
+
 ## Struktura souborů
 
+- `/BUILD_RULES.md` — Závazná technická pravidla a před-buildový checklist (Rust `edition 2021` / `E0597`, `windows-sys` features, Tauri v2 API, NSIS UTF-8 bez BOM, TypeScript a GitHub Actions) pro prevenci chyb při buildech na GitHubu.
 - `/index.html` — Vstupní HTML, české meta tagy a načtení písem (`Plus Jakarta Sans`, `DM Sans`, `JetBrains Mono`).
 - `/metadata.json` — Název a popis aplikace pro AI Studio.
 - `/public/embed.js` — Samostatný propojovací skript pro vložení do cizích webových aplikací i spuštění přes bookmarklet (`data-launch`, `data-auto-open`), přetažitelná plovoucí anotační lišta přímo nad DOMem (včetně textu `T`, paprsku se šipkou, změny velikosti, výřezu oblasti, `Ctrl+C`, uložení PNG/JPG) a přechodu do izolovaného `<iframe>` editoru přes `postMessage`.
@@ -70,6 +73,7 @@ Tento soubor slouží jako přesná mapa architektury aplikace pro rychlé a ús
 | Upravit automatické sestavení `.exe` instalátoru a přibalení `ffmpeg.exe` na GitHubu | `/.github/workflows/build-windows.yml` |
 | Upravit kontrolu aktualizací, průběh stahování, restart nebo dialog aktualizací | `/src/services/updaterService.ts`, `/src/components/UpdateDialog.tsx`, `/src-tauri/src/lib.rs`, `/src/App.tsx` |
 | Upravit české texty Windows NSIS instalátoru a odinstalátoru | `/src-tauri/windows/Czech.nsh`, `/src-tauri/tauri.conf.json` |
+| Zkontrolovat pravidla pro bezchybný GitHub Windows build (Rust/Tauri/NSIS/CI) | `/BUILD_RULES.md` |
 
 ## Pravidlo pro vydání nové verze (Auto-update)
 
