@@ -1,5 +1,5 @@
-﻿; Kompletní české texty pro Tauri v2 NSIS instalátor SnipMark
-; Uloženo v UTF-8 s BOM pro správné zobrazení diakritiky v NSIS 3.x
+; Kompletní české texty pro Tauri v2 NSIS instalátor SnipMark
+; Uloženo v čistém UTF-8 bez BOM (Tauri bundler přidá UTF-8 BOM automaticky při sestavení)
 
 LangString addOrReinstall ${LANG_CZECH} "Přidat nebo přeinstalovat součásti"
 LangString alreadyInstalled ${LANG_CZECH} "Aplikace je již nainstalována"

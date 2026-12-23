@@ -24,7 +24,7 @@ Tento soubor slouží jako přesná mapa architektury aplikace pro rychlé a ús
 - `/src/components/DesktopCaptureActionPopup.tsx` — Kompaktní bezrámečkové akční okno po pořízení desktopového výstřižku s náhledem a třemi tlačítky s ikonami (`Kopírovat`, `Editovat`, `Uložit`) a klávesovými zkratkami (`C`, `E`/`Enter`, `S`, `Esc`).
 - `/src/components/UpdateDialog.tsx` — Modální dialog aktualizací SnipMark pro všechny stavy (`checking`, `up-to-date`, `available`, `downloading` s průběhem, `installing`, `unconfigured`, `error`).
 - `/src-tauri/tauri.conf.json` — Konfigurace Tauri v2 desktopové aplikace pro Windows (`NSIS` instalátor v režimu `currentUser` do `AppData\Local\Programs\SnipMark`, bez admin práv, čeština + angličtina přes `customLanguageFiles`).
-- `/src-tauri/windows/Czech.nsh` — Kompletní český jazykový soubor (UTF-8 s BOM) pro všechny vlastní texty Tauri v2 NSIS instalátoru a odinstalátoru.
+- `/src-tauri/windows/Czech.nsh` — Kompletní český jazykový soubor (UTF-8 bez BOM — Tauri bundler přidá BOM automaticky) pro všechny vlastní texty Tauri v2 NSIS instalátoru a odinstalátoru.
 - `/src-tauri/Cargo.toml` — Rust závislosti pro desktopové jádro (`tauri`, `tauri-plugin-global-shortcut`, `tauri-plugin-updater`, `xcap`, `image`, `base64`, `arboard`, `rfd`).
 - `/src-tauri/build.rs` — Build skript Tauri pro vložení manifestu a ikon při kompilaci.
 - `/src-tauri/src/main.rs` — Windows vstupní bod bez konzolového okna (`windows_subsystem = "windows"`).
