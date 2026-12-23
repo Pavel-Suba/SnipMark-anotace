@@ -1,4 +1,5 @@
 mod scroll_capture;
+mod video_capture;
 
 use arboard::{Clipboard, ImageData};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -11,6 +12,13 @@ use scroll_capture::{
     ScrollCommand, ScrollControl,
 };
 use serde::{Deserialize, Serialize};
+use video_capture::{
+    check_desktop_ffmpeg_info, close_video_windows, discard_desktop_video_file,
+    export_desktop_video_internal, get_current_video_status, handle_video_control_command,
+    start_video_recording_workflow, AppVideoState, DesktopFfmpegCheck, DesktopVideoExportRequest,
+    DesktopVideoExportResult, DesktopVideoStatus, VideoCaptureTarget, VideoControlCommand,
+    VideoRecordingSettings,
+};
 use std::borrow::Cow;
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -71,6 +79,8 @@ pub struct OverlayInitData {
     pub windows: Vec<WindowInfo>,
     pub initial_mode: String,
     pub scroll_window_enabled: bool,
+    pub video_mode_enabled: bool,
+    pub video_settings: VideoRecordingSettings,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,6 +114,8 @@ pub(crate) struct CaptureSession {
     main_was_visible: bool,
     active_mode: String,
     scroll_window_enabled: bool,
+    video_mode_enabled: bool,
+    video_settings: VideoRecordingSettings,
 }
 
 struct PendingCapture {
@@ -388,7 +400,12 @@ pub(crate) fn finalize_and_show_action_popup(
     open_quick_action_popup(app, target_monitor.as_ref(), has_notice)
 }
 
-fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), String> {
+fn start_capture_session_internal(
+    app: &AppHandle,
+    delay_ms: u64,
+    video_mode_enabled: bool,
+    video_settings: VideoRecordingSettings,
+) -> Result<(), String> {
     {
         let state = app.state::<AppCaptureState>();
         if let Ok(mut scroll_slot) = state.scroll_control.lock() {
@@ -397,6 +414,8 @@ fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), 
             }
         };
     }
+    let _ = handle_video_control_command(app, VideoControlCommand::Cancel);
+    close_video_windows(app);
     close_scroll_hud_window(app);
     close_all_capture_overlays(app);
     close_quick_action_window(app);
@@ -529,6 +548,8 @@ fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), 
                 main_was_visible,
                 active_mode: "region".to_string(),
                 scroll_window_enabled: false,
+                video_mode_enabled,
+                video_settings,
             });
         };
     }
@@ -568,9 +589,23 @@ fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), 
 #[tauri::command]
 async fn start_capture_session(app: AppHandle, delay_ms: Option<u64>) -> Result<(), String> {
     let delay = delay_ms.unwrap_or(0);
-    tauri::async_runtime::spawn_blocking(move || start_capture_session_internal(&app, delay))
-        .await
-        .map_err(|e| format!("Chyba vlákna snímání: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        start_capture_session_internal(&app, delay, false, VideoRecordingSettings::default())
+    })
+    .await
+    .map_err(|e| format!("Chyba vlákna snímání: {e}"))?
+}
+
+#[tauri::command]
+async fn start_video_capture_session(
+    app: AppHandle,
+    settings: VideoRecordingSettings,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        start_capture_session_internal(&app, 0, true, settings)
+    })
+    .await
+    .map_err(|e| format!("Chyba vlákna spuštění video výběru: {e}"))?
 }
 
 #[tauri::command]
@@ -602,6 +637,8 @@ async fn get_overlay_init_data(
         windows: session.windows.clone(),
         initial_mode: session.active_mode.clone(),
         scroll_window_enabled: session.scroll_window_enabled,
+        video_mode_enabled: session.video_mode_enabled,
+        video_settings: session.video_settings.clone(),
     })
 }
 
@@ -629,9 +666,45 @@ async fn set_overlay_scroll_mode(
     if let Ok(mut guard) = state.session.lock() {
         if let Some(ref mut session) = *guard {
             session.scroll_window_enabled = enabled;
+            if enabled {
+                session.video_mode_enabled = false;
+            }
         }
     }
     let _ = app.emit("snipmark://overlay-scroll-mode", enabled);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_overlay_video_mode(
+    app: AppHandle,
+    state: State<'_, AppCaptureState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.session.lock() {
+        if let Some(ref mut session) = *guard {
+            session.video_mode_enabled = enabled;
+            if enabled {
+                session.scroll_window_enabled = false;
+            }
+        }
+    }
+    let _ = app.emit("snipmark://overlay-video-mode", enabled);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_overlay_video_settings(
+    app: AppHandle,
+    state: State<'_, AppCaptureState>,
+    settings: VideoRecordingSettings,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.session.lock() {
+        if let Some(ref mut session) = *guard {
+            session.video_settings = settings.clone();
+        }
+    }
+    let _ = app.emit("snipmark://overlay-video-settings", settings);
     Ok(())
 }
 
@@ -927,6 +1000,184 @@ async fn control_scroll_capture(
 }
 
 #[tauri::command]
+async fn check_desktop_ffmpeg(app: AppHandle) -> Result<DesktopFfmpegCheck, String> {
+    tauri::async_runtime::spawn_blocking(move || check_desktop_ffmpeg_info(&app))
+        .await
+        .map_err(|e| format!("Chyba kontroly FFmpeg: {e}"))
+}
+
+#[tauri::command]
+async fn start_desktop_video_region(
+    app: AppHandle,
+    monitor_id: u32,
+    region: RegionRatio,
+    settings: VideoRecordingSettings,
+) -> Result<(), String> {
+    let (target, main_was_visible) = {
+        let state = app.state::<AppCaptureState>();
+        let mut guard = state
+            .session
+            .lock()
+            .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "Relace snímání již byla ukončena.".to_string())?;
+        let mon = session
+            .monitors
+            .iter()
+            .find(|m| m.info.id == monitor_id)
+            .ok_or_else(|| "Vybraný monitor nebyl nalezen.".to_string())?;
+
+        let rx = region.x.clamp(0.0, 1.0);
+        let ry = region.y.clamp(0.0, 1.0);
+        let rw = region.width.clamp(0.0, 1.0 - rx);
+        let rh = region.height.clamp(0.0, 1.0 - ry);
+
+        let cap_x = mon.info.x + (rx * (mon.info.width as f64)).round() as i32;
+        let cap_y = mon.info.y + (ry * (mon.info.height as f64)).round() as i32;
+        let cap_w = ((rw * (mon.info.width as f64)).round() as u32).max(16);
+        let cap_h = ((rh * (mon.info.height as f64)).round() as u32).max(16);
+
+        let target = VideoCaptureTarget {
+            x: cap_x,
+            y: cap_y,
+            width: cap_w,
+            height: cap_h,
+            title: format!("Video oblasti · Monitor {}", mon.info.index),
+            monitor: mon.info.clone(),
+        };
+        let was_vis = session.main_was_visible;
+        *guard = None;
+        (target, was_vis)
+    };
+
+    start_video_recording_workflow(app, target, settings, main_was_visible)
+}
+
+#[tauri::command]
+async fn start_desktop_video_monitor(
+    app: AppHandle,
+    monitor_id: u32,
+    settings: VideoRecordingSettings,
+) -> Result<(), String> {
+    let (target, main_was_visible) = {
+        let state = app.state::<AppCaptureState>();
+        let mut guard = state
+            .session
+            .lock()
+            .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "Relace snímání již byla ukončena.".to_string())?;
+        let mon = session
+            .monitors
+            .iter()
+            .find(|m| m.info.id == monitor_id)
+            .ok_or_else(|| "Vybraný monitor nebyl nalezen.".to_string())?;
+
+        let target = VideoCaptureTarget {
+            x: mon.info.x,
+            y: mon.info.y,
+            width: mon.info.width,
+            height: mon.info.height,
+            title: format!("Video · Monitor {} ({}×{})", mon.info.index, mon.info.width, mon.info.height),
+            monitor: mon.info.clone(),
+        };
+        let was_vis = session.main_was_visible;
+        *guard = None;
+        (target, was_vis)
+    };
+
+    start_video_recording_workflow(app, target, settings, main_was_visible)
+}
+
+#[tauri::command]
+async fn start_desktop_video_window(
+    app: AppHandle,
+    window_id: u32,
+    settings: VideoRecordingSettings,
+) -> Result<(), String> {
+    let (target, main_was_visible) = {
+        let state = app.state::<AppCaptureState>();
+        let mut guard = state
+            .session
+            .lock()
+            .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "Relace snímání již byla ukončena.".to_string())?;
+        let win_info = session
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .cloned()
+            .ok_or_else(|| "Vybrané okno nebylo nalezeno.".to_string())?;
+        let mon = win_info
+            .monitor_id
+            .and_then(|mid| session.monitors.iter().find(|m| m.info.id == mid))
+            .or_else(|| session.monitors.first())
+            .ok_or_else(|| "Monitor okna nebyl nalezen.".to_string())?;
+
+        let cap_x = win_info.x.max(mon.info.x);
+        let cap_y = win_info.y.max(mon.info.y);
+        let max_w = ((mon.info.x + (mon.info.width as i32)) - cap_x).max(16) as u32;
+        let max_h = ((mon.info.y + (mon.info.height as i32)) - cap_y).max(16) as u32;
+        let cap_w = win_info.width.min(max_w).max(16);
+        let cap_h = win_info.height.min(max_h).max(16);
+
+        let target = VideoCaptureTarget {
+            x: cap_x,
+            y: cap_y,
+            width: cap_w,
+            height: cap_h,
+            title: format!("Video · {}", win_info.app_name),
+            monitor: mon.info.clone(),
+        };
+        let was_vis = session.main_was_visible;
+        *guard = None;
+        (target, was_vis)
+    };
+
+    start_video_recording_workflow(app, target, settings, main_was_visible)
+}
+
+#[tauri::command]
+async fn get_desktop_video_status(app: AppHandle) -> Result<DesktopVideoStatus, String> {
+    Ok(get_current_video_status(&app))
+}
+
+#[tauri::command]
+async fn control_desktop_video(app: AppHandle, action: String) -> Result<(), String> {
+    let cmd = match action.as_str() {
+        "pause" => VideoControlCommand::Pause,
+        "resume" => VideoControlCommand::Resume,
+        "stop" => VideoControlCommand::Stop,
+        "cancel" => VideoControlCommand::Cancel,
+        "toggle-mic" => VideoControlCommand::ToggleMic,
+        "toggle-system-audio" => VideoControlCommand::ToggleSystemAudio,
+        "toggle-live-draw" => VideoControlCommand::ToggleLiveDraw,
+        _ => return Err("Neznámý příkaz pro nahrávání videa.".to_string()),
+    };
+    handle_video_control_command(&app, cmd)
+}
+
+#[tauri::command]
+async fn export_desktop_video(
+    app: AppHandle,
+    request: DesktopVideoExportRequest,
+) -> Result<DesktopVideoExportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || export_desktop_video_internal(&app, request))
+        .await
+        .map_err(|e| format!("Chyba vlákna exportu videa: {e}"))?
+}
+
+#[tauri::command]
+async fn discard_desktop_video(file_path: String) -> Result<(), String> {
+    discard_desktop_video_file(&file_path);
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_pending_capture_summary(
     state: State<'_, AppCaptureState>,
 ) -> Result<QuickActionSummary, String> {
@@ -1044,8 +1295,20 @@ async fn complete_capture_action(app: AppHandle, action: String) -> Result<(), S
 
 fn trigger_background_capture_session(app: AppHandle) {
     thread::spawn(move || {
-        if let Err(err) = start_capture_session_internal(&app, 0) {
+        if let Err(err) =
+            start_capture_session_internal(&app, 0, false, VideoRecordingSettings::default())
+        {
             eprintln!("Spuštění relace snímání selhalo: {err}");
+        }
+    });
+}
+
+fn trigger_background_video_session(app: AppHandle) {
+    thread::spawn(move || {
+        if let Err(err) =
+            start_capture_session_internal(&app, 0, true, VideoRecordingSettings::default())
+        {
+            eprintln!("Spuštění relace nahrávání videa selhalo: {err}");
         }
     });
 }
@@ -1201,14 +1464,18 @@ async fn download_and_install_update(
 pub fn run() {
     tauri::Builder::default()
         .manage(AppCaptureState::default())
+        .manage(AppVideoState::default())
         .manage(AppUpdateState::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             start_capture_session,
+            start_video_capture_session,
             get_overlay_init_data,
             set_overlay_mode,
             set_overlay_scroll_mode,
+            set_overlay_video_mode,
+            set_overlay_video_settings,
             focus_overlay_monitor,
             cancel_capture_session,
             commit_region_capture,
@@ -1217,6 +1484,14 @@ pub fn run() {
             start_scrolling_window_capture,
             get_scroll_capture_status,
             control_scroll_capture,
+            check_desktop_ffmpeg,
+            start_desktop_video_region,
+            start_desktop_video_monitor,
+            start_desktop_video_window,
+            get_desktop_video_status,
+            control_desktop_video,
+            export_desktop_video,
+            discard_desktop_video,
             get_pending_capture_summary,
             complete_capture_action,
             get_app_version,
@@ -1231,11 +1506,19 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let video_item = MenuItem::with_id(
+                app,
+                "video",
+                "Nahrát video (Ctrl+Shift+R)",
+                true,
+                None::<&str>,
+            )?;
             let show_item = MenuItem::with_id(app, "show", "Otevřít SnipMark", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Ukončit", true, None::<&str>)?;
 
             let tray_menu = MenuBuilder::new(app)
                 .item(&capture_item)
+                .item(&video_item)
                 .item(&show_item)
                 .separator()
                 .item(&quit_item)
@@ -1243,10 +1526,11 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("SnipMark — Ctrl+Shift+S pro výstřižek")
+                .tooltip("SnipMark — Ctrl+Shift+S výstřižek · Ctrl+Shift+R video")
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "capture" => trigger_background_capture_session(app_handle.clone()),
+                    "video" => trigger_background_video_session(app_handle.clone()),
                     "show" => restore_main_window(app_handle),
                     "quit" => app_handle.exit(0),
                     _ => {}
@@ -1258,16 +1542,28 @@ pub fn run() {
 
             let _tray = tray_builder.build(app)?;
 
-            let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS);
+            let shortcut_snip = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS);
             if let Err(err) =
                 app.global_shortcut()
-                    .on_shortcut(shortcut, |app_handle, _shortcut, event| {
+                    .on_shortcut(shortcut_snip, |app_handle, _shortcut, event| {
                         if event.state() == ShortcutState::Pressed {
                             trigger_background_capture_session(app_handle.clone());
                         }
                     })
             {
                 eprintln!("Globální zkratku Ctrl+Shift+S se nepodařilo zaregistrovat: {err}");
+            }
+
+            let shortcut_video = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
+            if let Err(err) =
+                app.global_shortcut()
+                    .on_shortcut(shortcut_video, |app_handle, _shortcut, event| {
+                        if event.state() == ShortcutState::Pressed {
+                            trigger_background_video_session(app_handle.clone());
+                        }
+                    })
+            {
+                eprintln!("Globální zkratku Ctrl+Shift+R se nepodařilo zaregistrovat: {err}");
             }
 
             Ok(())

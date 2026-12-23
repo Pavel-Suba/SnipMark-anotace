@@ -1,5 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, AppWindow, Check, Crop, Monitor, ScrollText, Search, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  AppWindow,
+  Check,
+  Crop,
+  Mic,
+  Monitor,
+  ScrollText,
+  Search,
+  Video,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  DEFAULT_VIDEO_RECORDING_SETTINGS,
+  VIDEO_FPS_PRESETS,
+  VideoAudioMode,
+  VideoRecordingSettings,
+} from '../types';
 import {
   cancelDesktopCaptureSession,
   commitDesktopMonitorCapture,
@@ -15,6 +34,13 @@ import {
   setDesktopOverlayScrollMode,
   startDesktopScrollingWindowCapture,
 } from '../services/captureService';
+import {
+  commitDesktopVideoMonitor,
+  commitDesktopVideoRegion,
+  commitDesktopVideoWindow,
+  setDesktopOverlayVideoMode,
+  updateDesktopVideoSettings,
+} from '../services/videoService';
 
 interface DesktopCaptureOverlayProps {
   monitorId: number;
@@ -37,6 +63,10 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
   const [windowSearch, setWindowSearch] = useState('');
   const [showWindowList, setShowWindowList] = useState(true);
   const [scrollWindowEnabled, setScrollWindowEnabled] = useState(false);
+  const [videoModeEnabled, setVideoModeEnabled] = useState(false);
+  const [videoSettings, setVideoSettings] = useState<VideoRecordingSettings>(
+    DEFAULT_VIDEO_RECORDING_SETTINGS
+  );
   const [isCommitting, setIsCommitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -58,6 +88,10 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
           setMode(data.initialMode);
         }
         setScrollWindowEnabled(Boolean(data.scrollWindowEnabled));
+        setVideoModeEnabled(Boolean(data.videoModeEnabled));
+        if (data.videoSettings) {
+          setVideoSettings(data.videoSettings);
+        }
         const primary = data.monitors.find((m) => m.isPrimary) ?? data.monitors[0];
         if (primary) {
           setActiveMonitorId(primary.id);
@@ -102,6 +136,7 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
         if (typeof enabled === 'boolean') {
           setScrollWindowEnabled(enabled);
           if (enabled) {
+            setVideoModeEnabled(false);
             setMode('window');
             setDragRect(null);
             setIsDragging(false);
@@ -112,10 +147,33 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
       }
     );
 
+    const unlistenVideoMode = listenDesktopEvent<boolean>(
+      'snipmark://overlay-video-mode',
+      (enabled) => {
+        if (typeof enabled === 'boolean') {
+          setVideoModeEnabled(enabled);
+          if (enabled) {
+            setScrollWindowEnabled(false);
+          }
+        }
+      }
+    );
+
+    const unlistenVideoSettings = listenDesktopEvent<VideoRecordingSettings>(
+      'snipmark://overlay-video-settings',
+      (nextSettings) => {
+        if (nextSettings && typeof nextSettings.fps === 'number') {
+          setVideoSettings(nextSettings);
+        }
+      }
+    );
+
     return () => {
       unlistenMode();
       unlistenActive();
       unlistenScrollMode();
+      unlistenVideoMode();
+      unlistenVideoSettings();
     };
   }, []);
 
@@ -160,31 +218,50 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
       if (mode === 'monitor') {
         if (isCommitting) return;
         setIsCommitting(true);
-        commitDesktopMonitorCapture(targetId).catch((err) => {
-          setErrorText(err instanceof Error ? err.message : 'Zachycení monitoru selhalo.');
+        const req = videoModeEnabled
+          ? commitDesktopVideoMonitor(targetId, videoSettings)
+          : commitDesktopMonitorCapture(targetId);
+        req.catch((err) => {
+          setErrorText(
+            err instanceof Error
+              ? err.message
+              : videoModeEnabled
+              ? 'Spuštění nahrávání monitoru selhalo.'
+              : 'Zachycení monitoru selhalo.'
+          );
           setIsCommitting(false);
         });
       } else {
         focusDesktopOverlayMonitor(targetId).catch(() => {});
       }
     },
-    [isCommitting, mode]
+    [isCommitting, mode, videoModeEnabled, videoSettings]
   );
 
   const handleCommitCurrentMonitor = useCallback(() => {
     if (!initData || isCommitting) return;
     setIsCommitting(true);
-    commitDesktopMonitorCapture(initData.monitor.id).catch((err) => {
-      setErrorText(err instanceof Error ? err.message : 'Zachycení monitoru selhalo.');
+    const req = videoModeEnabled
+      ? commitDesktopVideoMonitor(initData.monitor.id, videoSettings)
+      : commitDesktopMonitorCapture(initData.monitor.id);
+    req.catch((err) => {
+      setErrorText(
+        err instanceof Error
+          ? err.message
+          : videoModeEnabled
+          ? 'Spuštění nahrávání monitoru selhalo.'
+          : 'Zachycení monitoru selhalo.'
+      );
       setIsCommitting(false);
     });
-  }, [initData, isCommitting]);
+  }, [initData, isCommitting, videoModeEnabled, videoSettings]);
 
   const handleToggleScrollWindow = useCallback(() => {
     setScrollWindowEnabled((prev) => {
       const next = !prev;
       setDesktopOverlayScrollMode(next).catch(() => {});
       if (next) {
+        setVideoModeEnabled(false);
         setMode('window');
         setDragRect(null);
         setIsDragging(false);
@@ -196,18 +273,41 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
     });
   }, []);
 
+  const handleToggleVideoMode = useCallback(() => {
+    setVideoModeEnabled((prev) => {
+      const next = !prev;
+      setDesktopOverlayVideoMode(next).catch(() => {});
+      if (next) {
+        setScrollWindowEnabled(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleUpdateVideoSettings = useCallback((patch: Partial<VideoRecordingSettings>) => {
+    setVideoSettings((prev) => {
+      const next = { ...prev, ...patch };
+      updateDesktopVideoSettings(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const handleCommitWindow = useCallback(
     (windowId: number) => {
       if (isCommitting) return;
       setIsCommitting(true);
       setErrorText(null);
-      const request = scrollWindowEnabled
+      const request = videoModeEnabled
+        ? commitDesktopVideoWindow(windowId, videoSettings)
+        : scrollWindowEnabled
         ? startDesktopScrollingWindowCapture(windowId)
         : commitDesktopWindowCapture(windowId);
       request.catch((err) => {
         setErrorText(
           err instanceof Error
             ? err.message
+            : videoModeEnabled
+            ? 'Spuštění nahrávání okna selhalo.'
             : scrollWindowEnabled
             ? 'Spuštění rolujícího snímání selhalo.'
             : 'Zachycení okna selhalo.'
@@ -215,7 +315,7 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
         setIsCommitting(false);
       });
     },
-    [isCommitting, scrollWindowEnabled]
+    [isCommitting, scrollWindowEnabled, videoModeEnabled, videoSettings]
   );
 
   // Okna viditelná na tomto monitoru s přepočtem do % rozměru viewportu
@@ -368,13 +468,23 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
     const vh = container?.clientHeight || window.innerHeight || 1;
 
     setIsCommitting(true);
-    commitDesktopRegionCapture(initData.monitor.id, {
+    const regionPayload = {
       x: Math.max(0, Math.min(1, x / vw)),
       y: Math.max(0, Math.min(1, y / vh)),
       width: Math.max(0.002, Math.min(1, width / vw)),
       height: Math.max(0.002, Math.min(1, height / vh)),
-    }).catch((err) => {
-      setErrorText(err instanceof Error ? err.message : 'Ořez vybrané oblasti selhal.');
+    };
+    const req = videoModeEnabled
+      ? commitDesktopVideoRegion(initData.monitor.id, regionPayload, videoSettings)
+      : commitDesktopRegionCapture(initData.monitor.id, regionPayload);
+    req.catch((err) => {
+      setErrorText(
+        err instanceof Error
+          ? err.message
+          : videoModeEnabled
+          ? 'Spuštění nahrávání oblasti selhalo.'
+          : 'Ořez vybrané oblasti selhal.'
+      );
       setIsCommitting(false);
       setDragRect(null);
     });
@@ -481,13 +591,19 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
         <div className="fixed inset-0 bg-slate-950/42 pointer-events-none" />
       )}
 
-      {/* Režim Celý monitor — modré orámování a potvrzovací výzva */}
+      {/* Režim Celý monitor — orámování a potvrzovací výzva */}
       {mode === 'monitor' && initData && (
-        <div className="fixed inset-0 border-4 border-blue-500/90 pointer-events-none flex items-center justify-center">
+        <div
+          className={`fixed inset-0 border-4 pointer-events-none flex items-center justify-center ${
+            videoModeEnabled ? 'border-rose-500/90' : 'border-blue-500/90'
+          }`}
+        >
           {isToolbarVisibleHere && (
             <div className="px-5 py-3 rounded-xl bg-slate-900/94 border border-slate-700 text-center shadow-2xl">
               <div className="text-sm font-semibold text-white">
-                Kliknutím zachytíte celý Monitor {initData.monitor.index}
+                {videoModeEnabled
+                  ? `Kliknutím nahrajete celý Monitor ${initData.monitor.index} (${videoSettings.fps} fps)`
+                  : `Kliknutím zachytíte celý Monitor ${initData.monitor.index}`}
               </div>
               <div className="mt-0.5 text-xs font-mono tabular-nums text-slate-300">
                 {initData.monitor.width} × {initData.monitor.height} px · {initData.monitor.name}
@@ -572,7 +688,7 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
 
             <div className="w-px h-6 bg-slate-700/80 mx-0.5 shrink-0" />
 
-            {/* Přepínač rolujícího snímání přímo na úvodní liště */}
+            {/* Přepínač rolujícího snímání */}
             <button
               type="button"
               role="switch"
@@ -603,6 +719,42 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
                 <span
                   className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
                     scrollWindowEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+            </button>
+
+            {/* Přepínač nahrávání videa přímo na overlay liště */}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={videoModeEnabled}
+              disabled={isCommitting}
+              onClick={handleToggleVideoMode}
+              title="Nahrát video — vyberte oblast, okno nebo celý monitor pro video záznam"
+              className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                videoModeEnabled
+                  ? 'bg-rose-600/25 border-rose-500/75 text-white'
+                  : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+              }`}
+            >
+              <Video
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  videoModeEnabled ? 'text-rose-400' : 'text-slate-400'
+                }`}
+              />
+              <span>Video</span>
+              <span
+                aria-hidden="true"
+                className={`relative inline-flex h-4 w-7 items-center rounded-full border transition-colors ${
+                  videoModeEnabled
+                    ? 'bg-rose-600 border-rose-500'
+                    : 'bg-slate-800 border-slate-600'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                    videoModeEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
                   }`}
                 />
               </span>
@@ -651,10 +803,22 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
                   type="button"
                   disabled={isCommitting}
                   onClick={handleCommitCurrentMonitor}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    videoModeEnabled
+                      ? 'bg-rose-600 hover:bg-rose-500'
+                      : 'bg-blue-600 hover:bg-blue-500'
+                  }`}
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Zachytit M{initData.monitor.index}</span>
+                  {videoModeEnabled ? (
+                    <Video className="w-3.5 h-3.5" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {videoModeEnabled
+                      ? `Nahrát M${initData.monitor.index}`
+                      : `Zachytit M${initData.monitor.index}`}
+                  </span>
                 </button>
               </>
             )}
@@ -673,10 +837,62 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
             </button>
           </div>
 
+          {/* Rychlá lišta nastavení videa (FPS 6/15/30/60 + zvuk) při aktivním režimu Video */}
+          {videoModeEnabled && (
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/95 border border-rose-500/40 shadow-xl text-xs text-slate-200">
+              <span className="text-[11px] font-semibold text-rose-300">FPS:</span>
+              <div className="flex items-center gap-1">
+                {VIDEO_FPS_PRESETS.map((p) => (
+                  <button
+                    key={p.fps}
+                    type="button"
+                    onClick={() => handleUpdateVideoSettings({ fps: p.fps })}
+                    title={p.description}
+                    className={`px-2 py-0.5 rounded font-mono tabular-nums text-[11px] font-semibold transition-colors cursor-pointer ${
+                      videoSettings.fps === p.fps
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {p.fps}
+                  </button>
+                ))}
+              </div>
+              <div className="w-px h-4 bg-slate-700" />
+              <span className="text-[11px] font-semibold text-slate-400">Zvuk:</span>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    ['none', 'Bez', VolumeX],
+                    ['mic', 'Mikrofon', Mic],
+                    ['system', 'Systém', Volume2],
+                    ['both', 'Obojí', Volume2],
+                  ] as Array<[VideoAudioMode, string, typeof Mic]>
+                ).map(([m, label, Icon]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => handleUpdateVideoSettings({ audioMode: m })}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                      videoSettings.audioMode === m
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Icon className="w-3 h-3" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Stručná nápověda podle režimu */}
           {mode === 'region' && (
             <div className="px-3 py-1 rounded-md bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 whitespace-nowrap">
-              Táhněte myší na libovolném monitoru pro výřez oblasti · Esc nebo pravý klik zruší
+              {videoModeEnabled
+                ? `Táhněte myší pro výběr oblasti videa (${videoSettings.fps} fps) · Esc zruší`
+                : 'Táhněte myší na libovolném monitoru pro výřez oblasti · Esc nebo pravý klik zruší'}
             </div>
           )}
 

@@ -38,6 +38,7 @@ import {
   Square,
   Trash2,
   Undo2,
+  Video,
   X,
   ZoomIn,
   ZoomOut,
@@ -98,6 +99,8 @@ interface AnnotationEditorProps {
   onShapesChange: (nextShapes: AnnotationShape[]) => void;
   onReplaceImage: (dataUrl: string, width: number, height: number, title?: string) => void;
   onSystemCapture: () => void;
+  onVideoCapture?: () => void;
+  hasRecordedVideo?: boolean;
   captureDelay?: CaptureDelaySeconds;
   onCaptureDelayChange?: (delay: CaptureDelaySeconds) => void;
   captureCountdown?: number | null;
@@ -334,6 +337,8 @@ export default function AnnotationEditor({
   onShapesChange,
   onReplaceImage,
   onSystemCapture,
+  onVideoCapture,
+  hasRecordedVideo = false,
   captureDelay = 0,
   onCaptureDelayChange,
   captureCountdown = null,
@@ -2358,6 +2363,27 @@ export default function AnnotationEditor({
             )}
           </div>
 
+          {onVideoCapture && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpenPopover(null);
+                onVideoCapture();
+              }}
+              title="Nahrát video obrazovky (6 / 15 / 30 / 60 fps, zvuk, MP4 / WebM / GIF)"
+              className="relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Video className="w-3.5 h-3.5 shrink-0" />
+              <span>Video</span>
+              {hasRecordedVideo && (
+                <span
+                  aria-hidden="true"
+                  className="w-1.5 h-1.5 rounded-full bg-white/95"
+                />
+              )}
+            </button>
+          )}
+
           <div className="h-5 w-px bg-slate-200 shrink-0" />
 
           {/* Barvy */}
@@ -3693,7 +3719,8 @@ export default function AnnotationEditor({
                   </div>
                   {(
                     [
-                      ['editor', 'Editor'],
+                      ['editor', 'Editor snímků'],
+                      ['video', 'Video studio'],
                       ['sandbox', 'Ukázková aplikace'],
                       ['embed', 'Napojení'],
                     ] as const

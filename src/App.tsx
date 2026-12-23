@@ -4,8 +4,11 @@ import {
   AnnotationShape,
   AppTab,
   CaptureDelaySeconds,
+  DEFAULT_VIDEO_RECORDING_SETTINGS,
   HostSaveResult,
+  RecordedVideoSession,
   SavedSnip,
+  VideoRecordingSettings,
 } from './types';
 import { createStarterPreviewDataUrl } from './services/annotationRenderer';
 import {
@@ -16,6 +19,13 @@ import {
   startDesktopCaptureSession,
   waitWithCountdown,
 } from './services/captureService';
+import {
+  discardDesktopVideo,
+  listenForDesktopVideoReady,
+  startDesktopVideoCaptureSession,
+  WebRecorderLiveState,
+  WebVideoRecorder,
+} from './services/videoService';
 import {
   UpdateState,
   checkForAppUpdate,
@@ -30,6 +40,13 @@ import EmbedConfigurator from './components/EmbedConfigurator';
 import DesktopCaptureOverlay from './components/DesktopCaptureOverlay';
 import DesktopCaptureActionPopup from './components/DesktopCaptureActionPopup';
 import DesktopScrollCaptureHud from './components/DesktopScrollCaptureHud';
+import DesktopVideoHud from './components/DesktopVideoHud';
+import DesktopVideoFxOverlay from './components/DesktopVideoFxOverlay';
+import VideoEditor from './components/VideoEditor';
+import {
+  VideoRecordingDialog,
+  WebRecordingFloatingHud,
+} from './components/VideoRecordingDialog';
 import UpdateDialog from './components/UpdateDialog';
 
 const STORAGE_KEY = 'snipmark_saved_snips_v1';
@@ -58,7 +75,9 @@ export default function App() {
   const isDesktopSubWindow =
     appMode === 'capture-overlay' ||
     appMode === 'capture-action' ||
-    appMode === 'capture-scroll';
+    appMode === 'capture-scroll' ||
+    appMode === 'capture-video-hud' ||
+    appMode === 'capture-video-fx';
 
   const [activeTab, setActiveTab] = useState<AppTab>('editor');
   const [sourceDataUrl, setSourceDataUrl] = useState<string>('');
@@ -83,6 +102,27 @@ export default function App() {
   const [updateState, setUpdateState] = useState<UpdateState>(() => createInitialUpdateState());
   const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState<boolean>(false);
+  const [videoSettings, setVideoSettings] = useState<VideoRecordingSettings>(
+    DEFAULT_VIDEO_RECORDING_SETTINGS
+  );
+  const [videoDialogOpen, setVideoDialogOpen] = useState<boolean>(false);
+  const [recordedVideo, setRecordedVideo] = useState<RecordedVideoSession | null>(null);
+  const [webRecorderState, setWebRecorderState] = useState<WebRecorderLiveState>({
+    phase: 'idle',
+    countdownRemaining: 0,
+    elapsedMs: 0,
+    estimatedBytes: 0,
+    micEnabled: false,
+    systemAudioEnabled: false,
+    hasMicTrack: false,
+    hasSystemAudioTrack: false,
+    fps: 15,
+    width: 1280,
+    height: 720,
+  });
+  const webRecorderRef = useRef<WebVideoRecorder | null>(null);
+  const recordedVideoRef = useRef<RecordedVideoSession | null>(null);
+  recordedVideoRef.current = recordedVideo;
   const captureAbortRef = useRef<AbortController | null>(null);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
   const updateStateRef = useRef<UpdateState>(updateState);
@@ -271,6 +311,128 @@ export default function App() {
       notify(`Obrazovka zachycena (${shot.width} × ${shot.height} px).`, 'success');
     });
   }, [isEmbedMode, isDesktopSubWindow, notify]);
+
+  // Příjem dokončeného nativního desktopového video záznamu z Rust backendu
+  useEffect(() => {
+    if (isEmbedMode || isDesktopSubWindow) return;
+    return listenForDesktopVideoReady((payload) => {
+      const prev = recordedVideoRef.current;
+      if (prev?.source === 'web' && prev.videoUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(prev.videoUrl);
+      } else if (prev?.source === 'desktop' && prev.desktopFilePath) {
+        void discardDesktopVideo(prev.desktopFilePath).catch(() => {});
+      }
+
+      const timeLabel = new Date().toLocaleTimeString('cs-CZ', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      setRecordedVideo({
+        id: `desktop-video-${Date.now()}`,
+        title: payload.title || `Video záznam · ${timeLabel}`,
+        createdAt: timeLabel,
+        source: 'desktop',
+        videoUrl: payload.streamUrl,
+        desktopFilePath: payload.filePath,
+        mimeType: 'video/mp4',
+        durationSec: payload.durationSec,
+        width: payload.width,
+        height: payload.height,
+        fps: payload.fps,
+        sizeBytes: payload.sizeBytes,
+        hasAudio: payload.hasAudio,
+      });
+      setActiveTab('video');
+      notify(`Video záznam dokončen (${payload.width}×${payload.height} · ${payload.fps} fps).`, 'success');
+    });
+  }, [isEmbedMode, isDesktopSubWindow, notify]);
+
+  // Úklid běžícího webového záznamníku při zavření aplikace
+  useEffect(() => {
+    return () => {
+      webRecorderRef.current?.cancel();
+      const cur = recordedVideoRef.current;
+      if (cur?.source === 'web' && cur.videoUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(cur.videoUrl);
+      }
+    };
+  }, []);
+
+  const handleStartDesktopVideo = useCallback(
+    async (settings: VideoRecordingSettings) => {
+      try {
+        await startDesktopVideoCaptureSession(settings);
+      } catch (err) {
+        notify(
+          err instanceof Error
+            ? err.message
+            : 'Nepodařilo se spustit desktopový výběr pro nahrávání videa.',
+          'error'
+        );
+      }
+    },
+    [notify]
+  );
+
+  const handleStartWebVideo = useCallback(
+    async (settings: VideoRecordingSettings) => {
+      if (webRecorderRef.current) {
+        webRecorderRef.current.cancel();
+        webRecorderRef.current = null;
+      }
+
+      const recorder = new WebVideoRecorder({
+        settings,
+        onStateChange: (next) => setWebRecorderState(next),
+        onCompleted: (session) => {
+          webRecorderRef.current = null;
+          const prev = recordedVideoRef.current;
+          if (prev?.source === 'web' && prev.videoUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(prev.videoUrl);
+          }
+          setRecordedVideo(session);
+          setActiveTab('video');
+          notify(
+            `Video záznam dokončen (${session.width}×${session.height} · ${session.fps} fps).`,
+            'success'
+          );
+        },
+        onError: (msg) => {
+          webRecorderRef.current = null;
+          notify(msg, 'error');
+        },
+      });
+
+      webRecorderRef.current = recorder;
+      try {
+        await recorder.start();
+      } catch (err) {
+        webRecorderRef.current = null;
+        setWebRecorderState((prev) => ({ ...prev, phase: 'idle', countdownRemaining: 0 }));
+        const msg =
+          err instanceof Error && err.name === 'NotAllowedError'
+            ? 'Výběr obrazovky pro nahrávání byl zrušen.'
+            : err instanceof Error
+            ? err.message
+            : 'Nahrávání obrazovky v tomto kontextu není povoleno.';
+        notify(msg, 'error');
+      }
+    },
+    [notify]
+  );
+
+  const handleExtractVideoFrameToEditor = useCallback(
+    (dataUrl: string, width: number, height: number, title: string) => {
+      setSourceDataUrl(dataUrl);
+      setImageWidth(width);
+      setImageHeight(height);
+      setSnipTitle(title);
+      setShapes([]);
+      setActiveTab('editor');
+      notify('Snímek z videa otevřen v anotačním editoru.', 'success');
+    },
+    [notify]
+  );
 
   // Načtení verze, naslouchání průběhu stahování a tichá kontrola aktualizací po startu desktopové aplikace
   const runUpdateCheck = useCallback(async (silent: boolean) => {
@@ -557,6 +719,14 @@ export default function App() {
     return <DesktopScrollCaptureHud />;
   }
 
+  if (appMode === 'capture-video-hud') {
+    return <DesktopVideoHud />;
+  }
+
+  if (appMode === 'capture-video-fx') {
+    return <DesktopVideoFxOverlay />;
+  }
+
   if (isEmbedMode) {
     return (
       <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50">
@@ -615,6 +785,8 @@ export default function App() {
             onShapesChange={setShapes}
             onReplaceImage={handleReplaceImage}
             onSystemCapture={handleSystemCapture}
+            onVideoCapture={() => setVideoDialogOpen(true)}
+            hasRecordedVideo={recordedVideo !== null}
             captureDelay={captureDelay}
             onCaptureDelayChange={setCaptureDelay}
             captureCountdown={captureCountdown}
@@ -629,6 +801,16 @@ export default function App() {
             updateAvailableVersion={updateState.availableVersion}
             updateChecking={updateState.status === 'checking'}
             onCheckForUpdate={handleOpenOrCheckUpdate}
+          />
+        )}
+
+        {activeTab === 'video' && (
+          <VideoEditor
+            session={recordedVideo}
+            onStartNewRecording={() => setVideoDialogOpen(true)}
+            onExtractFrameToEditor={handleExtractVideoFrameToEditor}
+            onBackToImageEditor={() => setActiveTab('editor')}
+            onNotify={notify}
           />
         )}
 
@@ -689,7 +871,8 @@ export default function App() {
               </div>
               {(
                 [
-                  ['editor', 'Editor'],
+                  ['editor', 'Editor snímků'],
+                  ['video', 'Video studio'],
                   ['sandbox', 'Ukázková aplikace'],
                   ['embed', 'Napojení'],
                 ] as const
@@ -796,6 +979,30 @@ export default function App() {
             </button>
           </div>
         )}
+
+      <VideoRecordingDialog
+        open={videoDialogOpen}
+        settings={videoSettings}
+        onSettingsChange={setVideoSettings}
+        onClose={() => setVideoDialogOpen(false)}
+        onStartDesktopCapture={(s) => void handleStartDesktopVideo(s)}
+        onStartWebRecording={(s) => void handleStartWebVideo(s)}
+      />
+
+      <WebRecordingFloatingHud
+        state={webRecorderState}
+        enableLiveAnnotations={videoSettings.enableLiveAnnotations}
+        onTogglePause={() => webRecorderRef.current?.togglePause()}
+        onStop={() => webRecorderRef.current?.stop()}
+        onCancel={() => webRecorderRef.current?.cancel()}
+        onToggleMic={() => webRecorderRef.current?.toggleMic()}
+        onToggleSystemAudio={() => webRecorderRef.current?.toggleSystemAudio()}
+        onBeginStroke={(kind, color, nx, ny) =>
+          webRecorderRef.current?.beginLiveStroke(kind, color, nx, ny) ?? 0
+        }
+        onExtendStroke={(id, nx, ny) => webRecorderRef.current?.extendLiveStroke(id, nx, ny)}
+        onFinishStroke={(id) => webRecorderRef.current?.finishLiveStroke(id)}
+      />
 
       <UpdateDialog
         open={updateDialogOpen}

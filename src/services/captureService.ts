@@ -123,6 +123,8 @@ export interface DesktopOverlayInitData {
   windows: DesktopWindowInfo[];
   initialMode: string;
   scrollWindowEnabled: boolean;
+  videoModeEnabled?: boolean;
+  videoSettings?: import('../types').VideoRecordingSettings;
 }
 
 export interface DesktopQuickActionSummary {

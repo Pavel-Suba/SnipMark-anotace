@@ -97,7 +97,146 @@ export interface SavedSnip {
   shapes: AnnotationShape[];
 }
 
-export type AppTab = 'editor' | 'sandbox' | 'embed';
+export type AppTab = 'editor' | 'video' | 'sandbox' | 'embed';
+
+export type VideoFpsPreset = 6 | 15 | 30 | 60;
+
+export const VIDEO_FPS_PRESETS: Array<{
+  fps: VideoFpsPreset;
+  label: string;
+  description: string;
+  bitrateBps: number;
+}> = [
+  {
+    fps: 6,
+    label: 'Ultra-kompaktní',
+    description: '6 fps · nejmenší soubor pro e-mail a dlouhé postupy',
+    bitrateBps: 900_000,
+  },
+  {
+    fps: 15,
+    label: 'Kompaktní',
+    description: '15 fps · ideální pro Jira, Teams a hlášení chyb',
+    bitrateBps: 1_800_000,
+  },
+  {
+    fps: 30,
+    label: 'Standard',
+    description: '30 fps · vyvážená kvalita pro návody a ukázky',
+    bitrateBps: 3_500_000,
+  },
+  {
+    fps: 60,
+    label: 'Plynulé',
+    description: '60 fps · maximální plynulost animací a videa',
+    bitrateBps: 6_000_000,
+  },
+];
+
+export type VideoAudioMode = 'none' | 'mic' | 'system' | 'both';
+
+export type VideoWebcamCorner = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+
+export type VideoExportFormat = 'mp4' | 'webm' | 'gif';
+
+export interface VideoRecordingSettings {
+  fps: VideoFpsPreset;
+  audioMode: VideoAudioMode;
+  countdownSeconds: 0 | 3 | 5;
+  highlightClicks: boolean;
+  showKeystrokes: boolean;
+  enableWebcamPip: boolean;
+  webcamCorner: VideoWebcamCorner;
+  enableLiveAnnotations: boolean;
+}
+
+export const DEFAULT_VIDEO_RECORDING_SETTINGS: VideoRecordingSettings = {
+  fps: 15,
+  audioMode: 'none',
+  countdownSeconds: 3,
+  highlightClicks: true,
+  showKeystrokes: true,
+  enableWebcamPip: false,
+  webcamCorner: 'bottom-right',
+  enableLiveAnnotations: true,
+};
+
+export interface VideoBlurRegion {
+  id: string;
+  /** Normalizované souřadnice 0..1 vůči rozměrům videa */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  blurRadius: number;
+  mode: BlurStyleMode;
+  /** Časové rozpětí v sekundách (výchozí 0 až celá délka videa) */
+  startTime: number;
+  endTime: number;
+  label?: string;
+}
+
+export interface RecordedVideoSession {
+  id: string;
+  title: string;
+  createdAt: string;
+  source: 'web' | 'desktop';
+  videoUrl: string;
+  blob?: Blob;
+  desktopFilePath?: string;
+  mimeType: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  sizeBytes: number;
+  hasAudio: boolean;
+}
+
+export interface DesktopVideoStatus {
+  phase: 'idle' | 'countdown' | 'recording' | 'paused' | 'finalizing' | 'error';
+  countdownRemaining: number;
+  elapsedMs: number;
+  fps: number;
+  width: number;
+  height: number;
+  fileSizeBytes: number;
+  micEnabled: boolean;
+  systemAudioEnabled: boolean;
+  highlightClicks: boolean;
+  showKeystrokes: boolean;
+  enableWebcamPip: boolean;
+  webcamCorner: VideoWebcamCorner;
+  liveDrawMode: boolean;
+  sourceTitle: string;
+  captureX: number;
+  captureY: number;
+  monitorX: number;
+  monitorY: number;
+  monitorWidth: number;
+  monitorHeight: number;
+  message?: string | null;
+}
+
+export interface DesktopVideoReadyPayload {
+  filePath: string;
+  streamUrl: string;
+  title: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  sizeBytes: number;
+  hasAudio: boolean;
+}
+
+export interface DesktopVideoInputFxEvent {
+  kind: 'click' | 'key';
+  x?: number;
+  y?: number;
+  button?: 'left' | 'right' | 'middle';
+  label?: string;
+}
 
 export type ExportFormat = 'image/png' | 'image/jpeg';
 
