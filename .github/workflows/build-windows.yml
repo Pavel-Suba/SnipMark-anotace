@@ -23,7 +23,7 @@ jobs:
           node-version: 22
 
       - name: Install npm dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
