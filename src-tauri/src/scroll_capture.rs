@@ -285,8 +285,9 @@ fn capture_window_frame(
     let mon_h = mon_img.height();
     let rel_x = (win_meta.x - mon_info.x).max(0) as u32;
     let rel_y = (win_meta.y - mon_info.y).max(0) as u32;
+    let raw = mon_img.into_raw();
     Some(crop_rgba_buffer(
-        &mon_img.into_raw(),
+        &raw,
         mon_w,
         mon_h,
         rel_x,
@@ -623,10 +624,10 @@ pub fn run_scrolling_capture_workflow(
         let state = app.state::<AppCaptureState>();
         if let Ok(mut slot) = state.scroll_control.lock() {
             *slot = Some(Arc::clone(&control));
-        }
+        };
         if let Ok(mut session) = state.session.lock() {
             *session = None;
-        }
+        };
     }
 
     close_all_capture_overlays(&app);
@@ -638,7 +639,7 @@ pub fn run_scrolling_capture_workflow(
             let state = app_ref.state::<AppCaptureState>();
             if let Ok(mut slot) = state.scroll_control.lock() {
                 *slot = None;
-            }
+            };
         };
 
         // Krátká prodleva, aby overlay zmizel a cílové okno se čistě překreslilo

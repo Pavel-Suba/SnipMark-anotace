@@ -395,7 +395,7 @@ fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), 
             if let Some(ctrl) = scroll_slot.take() {
                 ctrl.send_command(ScrollCommand::Cancel);
             }
-        }
+        };
     }
     close_scroll_hud_window(app);
     close_all_capture_overlays(app);
