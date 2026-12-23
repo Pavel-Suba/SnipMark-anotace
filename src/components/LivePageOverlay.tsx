@@ -54,6 +54,7 @@ import {
   TextBoxInlineEditor,
   TextWithImageIcon,
 } from './TextBoxRichOverlay';
+import CompactPresetSlider from './CompactPresetSlider';
 
 interface LivePageOverlayProps {
   targetElementRef: React.RefObject<HTMLElement | null>;
@@ -89,7 +90,10 @@ const LIVE_TOOLS: { id: AnnotationTool; label: string; icon: React.ReactNode }[]
 ];
 
 const COLORS = ['#ef4444', '#f97316', '#eab308', '#16a34a', '#2563eb', '#0f172a'];
-const BLUR_STEPS = [4, 6, 10, 16];
+const BLUR_STEPS = [4, 8, 14];
+const STROKE_PRESETS = [2, 4, 8];
+const HIGHLIGHTER_PRESETS = [12, 18, 28];
+const FONT_SIZE_PRESETS = [14, 18, 26];
 
 const LIVE_SHAPE_KINDS: { id: RectShapeKind; label: string }[] = [
   { id: 'rect', label: 'Obdélník' },
@@ -169,6 +173,12 @@ export default function LivePageOverlay({
   const [activeLineArrowEnd, setActiveLineArrowEnd] = useState<boolean>(false);
   const [activeBlurRadius, setActiveBlurRadius] = useState<number>(6);
   const [activeBlurMode, setActiveBlurMode] = useState<BlurStyleMode>('gaussian');
+  const [activeStrokeWidth, setActiveStrokeWidth] = useState<number>(4);
+  const [activeHighlighterWidth, setActiveHighlighterWidth] = useState<number>(18);
+  const [activeFontSize, setActiveFontSize] = useState<number>(15);
+  const [openSliderPopover, setOpenSliderPopover] = useState<
+    'stroke' | 'highlighter' | 'blur' | 'font' | null
+  >(null);
   const [shapes, setShapes] = useState<AnnotationShape[]>([]);
   const [draftShape, setDraftShape] = useState<AnnotationShape | null>(null);
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
@@ -242,16 +252,39 @@ export default function LivePageOverlay({
     const el = targetElementRef.current;
     if (!el) return;
     const sync = () => {
-      setLayerSize({
-        width: el.clientWidth,
-        height: el.clientHeight,
-      });
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setLayerSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
     };
     sync();
-    const ro = new ResizeObserver(sync);
+    let rafId = 0;
+    const ro = new ResizeObserver(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        sync();
+      });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [targetElementRef]);
+
+  // Zavření rozbalovacího posuvníku kliknutím mimo lištu
+  useEffect(() => {
+    if (!openSliderPopover) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('[data-toolbar-popover]')) {
+        return;
+      }
+      setOpenSliderPopover(null);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [openSliderPopover]);
 
   // Udržení přetažené lišty uvnitř plochy při změně velikosti kontejneru
   useEffect(() => {
@@ -542,7 +575,9 @@ export default function LivePageOverlay({
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (hostSavePopoverOpen) {
+        if (openSliderPopover) {
+          setOpenSliderPopover(null);
+        } else if (hostSavePopoverOpen) {
           if (!hostSavePending) setHostSavePopoverOpen(false);
         } else if (editingTextBoxId) {
           setEditingTextBoxId(null);
@@ -566,6 +601,7 @@ export default function LivePageOverlay({
     onClose,
     hostSavePopoverOpen,
     hostSavePending,
+    openSliderPopover,
   ]);
 
   const getCoords = (e: React.PointerEvent): { x: number; y: number } => {
@@ -687,7 +723,7 @@ export default function LivePageOverlay({
         id: `live-arrow-${Date.now()}`,
         type: 'arrow',
         color: activeColor,
-        strokeWidth: 4,
+        strokeWidth: activeStrokeWidth,
         scale: 1,
         x,
         y,
@@ -704,7 +740,7 @@ export default function LivePageOverlay({
         id: `live-${activeTool}-${Date.now()}`,
         type: activeTool,
         color: activeColor,
-        strokeWidth: activeTool === 'textbox' ? 2.5 : 3,
+        strokeWidth: activeTool === 'textbox' ? 2.5 : activeStrokeWidth,
         scale: 1,
         x,
         y,
@@ -731,7 +767,7 @@ export default function LivePageOverlay({
         ...(activeTool === 'textbox'
           ? {
               text: '',
-              fontSize: 15,
+              fontSize: activeFontSize,
               blocks: [{ id: `tb-${Date.now()}`, kind: 'text', text: '' }],
             }
           : {}),
@@ -750,7 +786,7 @@ export default function LivePageOverlay({
               ? '#eab308'
               : activeColor
             : activeColor,
-        strokeWidth: activeTool === 'highlighter' ? 18 : 4,
+        strokeWidth: activeTool === 'highlighter' ? activeHighlighterWidth : activeStrokeWidth,
         scale: 1,
         points: [{ x, y }],
       });
@@ -1517,9 +1553,9 @@ export default function LivePageOverlay({
                   : selectedShape.type === 'rect'
                   ? 3
                   : 4;
-              const minW = selectedShape.type === 'highlighter' ? 8 : 2;
-              const maxW = selectedShape.type === 'highlighter' ? 36 : 16;
-              const stepW = selectedShape.type === 'highlighter' ? 3 : 1;
+              const minW = selectedShape.type === 'highlighter' ? 8 : 1;
+              const maxW = selectedShape.type === 'highlighter' ? 48 : 20;
+              const stepW = selectedShape.type === 'highlighter' ? 2 : 1;
               return (
                 <>
                   <button
@@ -1958,6 +1994,199 @@ export default function LivePageOverlay({
                   )}
                 </div>
               )}
+              <div className="h-5 w-px bg-slate-700" />
+              <CompactPresetSlider
+                theme="dark"
+                compact
+                popoverId="live-stroke"
+                isOpen={openSliderPopover === 'stroke'}
+                onOpenChange={(next) => setOpenSliderPopover(next ? 'stroke' : null)}
+                label="Obrys"
+                ariaLabel="Tloušťka obrysu"
+                popoverTitle="Tloušťka obrysu"
+                value={selRect ? selRect.strokeWidth || activeStrokeWidth : activeStrokeWidth}
+                presets={STROKE_PRESETS}
+                min={1}
+                max={20}
+                step={1}
+                previewKind="stroke"
+                previewColor={selRect ? selRect.color : activeColor}
+                onPresetSelect={(next) => {
+                  setActiveStrokeWidth(next);
+                  if (selRect) {
+                    pushHistory();
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selRect.id ? { ...s, strokeWidth: next } : s))
+                    );
+                  }
+                }}
+                onDragStart={() => {
+                  if (selRect) pushHistory();
+                }}
+                onChange={(next) => {
+                  setActiveStrokeWidth(next);
+                  if (selRect) {
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selRect.id ? { ...s, strokeWidth: next } : s))
+                    );
+                  }
+                }}
+              />
+            </>
+          );
+        })()}
+
+        {(activeTool === 'highlighter' || selectedShape?.type === 'highlighter') && (() => {
+          const selH = selectedShape?.type === 'highlighter' ? selectedShape : null;
+          const curW = selH ? selH.strokeWidth || activeHighlighterWidth : activeHighlighterWidth;
+          return (
+            <>
+              <div className="h-5 w-px bg-slate-700" />
+              <CompactPresetSlider
+                theme="dark"
+                compact
+                popoverId="live-highlighter"
+                isOpen={openSliderPopover === 'highlighter'}
+                onOpenChange={(next) => setOpenSliderPopover(next ? 'highlighter' : null)}
+                label="Šířka"
+                ariaLabel="Tloušťka zvýrazňovače"
+                popoverTitle="Tloušťka zvýrazňovače"
+                value={curW}
+                presets={HIGHLIGHTER_PRESETS}
+                min={8}
+                max={48}
+                step={1}
+                previewKind="highlighter"
+                previewColor={selH ? selH.color : activeColor}
+                onPresetSelect={(next) => {
+                  setActiveHighlighterWidth(next);
+                  if (selH) {
+                    pushHistory();
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selH.id ? { ...s, strokeWidth: next } : s))
+                    );
+                  }
+                }}
+                onDragStart={() => {
+                  if (selH) pushHistory();
+                }}
+                onChange={(next) => {
+                  setActiveHighlighterWidth(next);
+                  if (selH) {
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selH.id ? { ...s, strokeWidth: next } : s))
+                    );
+                  }
+                }}
+              />
+            </>
+          );
+        })()}
+
+        {(activeTool === 'pen' ||
+          activeTool === 'arrow' ||
+          selectedShape?.type === 'pen' ||
+          selectedShape?.type === 'arrow') &&
+          activeTool !== 'highlighter' &&
+          selectedShape?.type !== 'highlighter' &&
+          activeTool !== 'rect' &&
+          selectedShape?.type !== 'rect' &&
+          activeTool !== 'blur' &&
+          selectedShape?.type !== 'blur' &&
+          activeTool !== 'textbox' &&
+          selectedShape?.type !== 'textbox' &&
+          (() => {
+            const selLine =
+              selectedShape?.type === 'pen' || selectedShape?.type === 'arrow'
+                ? selectedShape
+                : null;
+            const curW = selLine ? selLine.strokeWidth || activeStrokeWidth : activeStrokeWidth;
+            return (
+              <>
+                <div className="h-5 w-px bg-slate-700" />
+                <CompactPresetSlider
+                  theme="dark"
+                  compact
+                  popoverId="live-line-stroke"
+                  isOpen={openSliderPopover === 'stroke'}
+                  onOpenChange={(next) => setOpenSliderPopover(next ? 'stroke' : null)}
+                  label="Tloušťka"
+                  ariaLabel="Tloušťka čáry"
+                  popoverTitle="Tloušťka čáry"
+                  value={curW}
+                  presets={STROKE_PRESETS}
+                  min={1}
+                  max={20}
+                  step={1}
+                  previewKind="stroke"
+                  previewColor={selLine ? selLine.color : activeColor}
+                  onPresetSelect={(next) => {
+                    setActiveStrokeWidth(next);
+                    if (selLine) {
+                      pushHistory();
+                      setShapes((prev) =>
+                        prev.map((s) => (s.id === selLine.id ? { ...s, strokeWidth: next } : s))
+                      );
+                    }
+                  }}
+                  onDragStart={() => {
+                    if (selLine) pushHistory();
+                  }}
+                  onChange={(next) => {
+                    setActiveStrokeWidth(next);
+                    if (selLine) {
+                      setShapes((prev) =>
+                        prev.map((s) => (s.id === selLine.id ? { ...s, strokeWidth: next } : s))
+                      );
+                    }
+                  }}
+                />
+              </>
+            );
+          })()}
+
+        {(activeTool === 'textbox' || selectedShape?.type === 'textbox') && (() => {
+          const selText = selectedShape?.type === 'textbox' ? selectedShape : null;
+          const curSize = selText ? selText.fontSize ?? activeFontSize : activeFontSize;
+          return (
+            <>
+              <div className="h-5 w-px bg-slate-700" />
+              <CompactPresetSlider
+                theme="dark"
+                compact
+                popoverId="live-font"
+                isOpen={openSliderPopover === 'font'}
+                onOpenChange={(next) => setOpenSliderPopover(next ? 'font' : null)}
+                label="Písmo"
+                ariaLabel="Velikost písma"
+                popoverTitle="Velikost písma"
+                value={curSize}
+                presets={FONT_SIZE_PRESETS}
+                min={10}
+                max={72}
+                step={1}
+                previewKind="font"
+                onPresetSelect={(next) => {
+                  setActiveFontSize(next);
+                  if (selText) {
+                    pushHistory();
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selText.id ? { ...s, fontSize: next } : s))
+                    );
+                  }
+                }}
+                onDragStart={() => {
+                  if (selText) pushHistory();
+                }}
+                onChange={(next) => {
+                  setActiveFontSize(next);
+                  if (selText) {
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selText.id ? { ...s, fontSize: next } : s))
+                    );
+                  }
+                }}
+              />
             </>
           );
         })()}
@@ -2009,30 +2238,42 @@ export default function LivePageOverlay({
                   Mozaika
                 </button>
               </div>
-              <div className="flex items-center gap-1">
-                {BLUR_STEPS.map((step) => (
-                  <button
-                    key={`live-tb-blur-${step}`}
-                    type="button"
-                    onClick={() => {
-                      setActiveBlurRadius(step);
-                      if (selBlur) {
-                        pushHistory();
-                        setShapes((prev) =>
-                          prev.map((s) => (s.id === selBlur.id ? { ...s, blurRadius: step } : s))
-                        );
-                      }
-                    }}
-                    className={`px-1.5 py-1 text-[11px] font-mono tabular-nums rounded-md border cursor-pointer ${
-                      curRadius === step
-                        ? 'bg-blue-600 text-white border-blue-500'
-                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                    }`}
-                  >
-                    {step}px
-                  </button>
-                ))}
-              </div>
+              <CompactPresetSlider
+                theme="dark"
+                compact
+                popoverId="live-blur"
+                isOpen={openSliderPopover === 'blur'}
+                onOpenChange={(next) => setOpenSliderPopover(next ? 'blur' : null)}
+                label="Síla"
+                ariaLabel="Síla rozmazání"
+                popoverTitle="Síla rozmazání"
+                value={curRadius}
+                presets={BLUR_STEPS}
+                min={2}
+                max={24}
+                step={1}
+                previewKind="blur"
+                onPresetSelect={(next) => {
+                  setActiveBlurRadius(next);
+                  if (selBlur) {
+                    pushHistory();
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selBlur.id ? { ...s, blurRadius: next } : s))
+                    );
+                  }
+                }}
+                onDragStart={() => {
+                  if (selBlur) pushHistory();
+                }}
+                onChange={(next) => {
+                  setActiveBlurRadius(next);
+                  if (selBlur) {
+                    setShapes((prev) =>
+                      prev.map((s) => (s.id === selBlur.id ? { ...s, blurRadius: next } : s))
+                    );
+                  }
+                }}
+              />
             </>
           );
         })()}

@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
   ArrowUpRight,
+  ArrowUpToLine,
+  Camera,
   Check,
+  ChevronDown,
   ClipboardCopy,
   Clock,
   Crop,
@@ -10,6 +16,7 @@ import {
   EyeOff,
   FileText,
   FolderOpen,
+  GripVertical,
   Hand,
   Highlighter,
   History,
@@ -18,12 +25,13 @@ import {
   MapPin,
   Maximize2,
   Minus,
-  Monitor,
+  MoreHorizontal,
   MousePointer2,
   Pencil,
   Plus,
   Redo2,
   Save,
+  Settings,
   Square,
   Trash2,
   Undo2,
@@ -34,6 +42,7 @@ import {
 import {
   AnnotationShape,
   AnnotationTool,
+  AppTab,
   BlurStyleMode,
   CAPTURE_DELAY_OPTIONS,
   CaptureDelaySeconds,
@@ -68,12 +77,14 @@ import {
   estimateTextHeight,
   fitImageToTextBox,
   insertOrReplaceImageInBlocks,
+  LayerMoveDirection,
   removeImageFromBlocks,
   TextBoxContextMenu,
   TextBoxImageCropModal,
   TextBoxInlineEditor,
   TextWithImageIcon,
 } from './TextBoxRichOverlay';
+import CompactPresetSlider from './CompactPresetSlider';
 
 interface AnnotationEditorProps {
   sourceDataUrl: string;
@@ -102,6 +113,8 @@ interface AnnotationEditorProps {
     height: number;
     note: string;
   }) => Promise<HostSaveResult>;
+  activeTab?: AppTab;
+  onTabChange?: (tab: AppTab) => void;
 }
 
 const PALETTE = [
@@ -113,7 +126,17 @@ const PALETTE = [
   { hex: '#0f172a', name: 'Tmavá' },
 ];
 
-const BLUR_STEPS = [4, 6, 10, 16];
+const BLUR_STEPS = [4, 8, 14];
+const STROKE_PRESETS = [2, 4, 8];
+const HIGHLIGHTER_PRESETS = [12, 18, 28];
+const FONT_SIZE_PRESETS = [14, 18, 26];
+const CROP_ASPECT_PRESETS: { id: string; label: string; ratio: number | null }[] = [
+  { id: 'free', label: 'Volný', ratio: null },
+  { id: '1:1', label: '1:1', ratio: 1 },
+  { id: '4:3', label: '4:3', ratio: 4 / 3 },
+  { id: '16:9', label: '16:9', ratio: 16 / 9 },
+  { id: '9:16', label: '9:16', ratio: 9 / 16 },
+];
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 4;
@@ -244,10 +267,13 @@ export default function AnnotationEditor({
   hostSaveEnabled = false,
   hostSaveLabel = 'Uložit do aplikace',
   onHostSave,
+  activeTab = 'editor',
+  onTabChange,
 }: AnnotationEditorProps) {
   const [activeTool, setActiveTool] = useState<AnnotationTool>('textbox');
   const [activeColor, setActiveColor] = useState<string>('#ef4444');
   const [activeStrokeWidth, setActiveStrokeWidth] = useState<number>(4);
+  const [activeHighlighterWidth, setActiveHighlighterWidth] = useState<number>(18);
   const [activeFontSize, setActiveFontSize] = useState<number>(16);
   const [activeBlurRadius, setActiveBlurRadius] = useState<number>(6);
   const [activeBlurMode, setActiveBlurMode] = useState<BlurStyleMode>('gaussian');
@@ -274,8 +300,21 @@ export default function AnnotationEditor({
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('none');
 
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
+  const [cropAspectRatio, setCropAspectRatio] = useState<number | null>(null);
+  const handleApplyCropRef = useRef<() => void>(() => {});
   const [zoom, setZoom] = useState<number>(1);
   const [inspectorTab, setInspectorTab] = useState<'layers' | 'history'>('layers');
+  const [openPopover, setOpenPopover] = useState<
+    'delay' | 'fill' | 'stroke' | 'highlighter' | 'blur' | 'font' | 'export' | 'more' | 'settings' | null
+  >(null);
+  const [overflowKeys, setOverflowKeys] = useState<
+    Array<'save' | 'export' | 'upload' | 'zoom' | 'history' | 'copy'>
+  >([]);
+  const [draggedLayerId, setDraggedLayerId] = useState<string | null>(null);
+  const [layerDropTarget, setLayerDropTarget] = useState<{
+    id: string;
+    position: 'above' | 'below';
+  } | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
 
   const [hostSavePopoverOpen, setHostSavePopoverOpen] = useState<boolean>(false);
@@ -292,6 +331,24 @@ export default function AnnotationEditor({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const leftCoreRef = useRef<HTMLDivElement | null>(null);
+  const embedActionsRef = useRef<HTMLDivElement | null>(null);
+  const overflowItemRefs = useRef<
+    Partial<Record<'save' | 'export' | 'upload' | 'zoom' | 'history' | 'copy', HTMLElement | null>>
+  >({});
+  const cachedWidthsRef = useRef<
+    Record<'save' | 'export' | 'upload' | 'zoom' | 'history' | 'copy', number>
+  >({
+    save: 78,
+    export: 88,
+    upload: 36,
+    zoom: 108,
+    history: 102,
+    copy: 98,
+  });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textBoxFileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetTextBoxRef = useRef<{
@@ -320,11 +377,17 @@ export default function AnnotationEditor({
     clientX: number;
     clientY: number;
   } | null>(null);
+  const centerStageOnLayoutRef = useRef<boolean>(true);
 
-  const selectedShape = useMemo(
-    () => shapes.find((s) => s.id === selectedShapeId) ?? null,
+  const selectedShapeIndex = useMemo(
+    () => (selectedShapeId ? shapes.findIndex((s) => s.id === selectedShapeId) : -1),
     [shapes, selectedShapeId]
   );
+
+  const selectedShape = selectedShapeIndex >= 0 ? shapes[selectedShapeIndex] : null;
+  const canMoveSelectedForward =
+    selectedShapeIndex >= 0 && selectedShapeIndex < shapes.length - 1;
+  const canMoveSelectedBackward = selectedShapeIndex > 0;
 
   // Načtení podkladového obrázku do Image objektu
   useEffect(() => {
@@ -337,76 +400,261 @@ export default function AnnotationEditor({
     img.src = sourceDataUrl;
   }, [sourceDataUrl]);
 
+  const applyCenteredStage = useCallback((targetZoom: number) => {
+    const vp = viewportRef.current;
+    const stage = stageRef.current;
+    const wrap = canvasWrapRef.current;
+    if (!vp || !stage || !wrap || !imageWidth || !imageHeight) return;
+
+    const w = Math.round(imageWidth * targetZoom);
+    const h = Math.round(imageHeight * targetZoom);
+    const vpW = vp.clientWidth;
+    const vpH = vp.clientHeight;
+    const padLeft = Math.max(24, Math.floor((vpW - w) / 2));
+    const padTop = Math.max(24, Math.floor((vpH - h) / 2));
+    const stageW = Math.max(vpW, padLeft + w + 24);
+    const stageH = Math.max(vpH, padTop + h + 24);
+
+    stage.style.width = `${stageW}px`;
+    stage.style.height = `${stageH}px`;
+    wrap.style.left = `${padLeft}px`;
+    wrap.style.top = `${padTop}px`;
+    vp.scrollLeft = Math.max(0, Math.round((stageW - vpW) / 2));
+    vp.scrollTop = Math.max(0, Math.round((stageH - vpH) / 2));
+  }, [imageWidth, imageHeight]);
+
   // Automatické přizpůsobení zoomu při změně rozměrů obrázku
   const fitCanvasToViewport = useCallback(() => {
     const vp = viewportRef.current;
     if (!vp || !imageWidth || !imageHeight) return;
     const availW = Math.max(320, vp.clientWidth - 64);
     const availH = Math.max(240, vp.clientHeight - 64);
-    const nextZoom = Math.min(1, availW / imageWidth, availH / imageHeight);
-    setZoom(Math.max(MIN_ZOOM, Math.round(nextZoom * 100) / 100));
-  }, [imageWidth, imageHeight]);
+    const nextZoom = Math.max(
+      MIN_ZOOM,
+      Math.round(Math.min(1, availW / imageWidth, availH / imageHeight) * 100) / 100
+    );
+    zoomAnchorRef.current = null;
+    centerStageOnLayoutRef.current = true;
+    zoomRef.current = nextZoom;
+    setZoom(nextZoom);
+    applyCenteredStage(nextZoom);
+  }, [imageWidth, imageHeight, applyCenteredStage]);
+
+  const zoomAroundViewportCenter = useCallback((computeNext: (current: number) => number) => {
+    const vp = viewportRef.current;
+    const canvas = canvasRef.current;
+    const prevZoom = zoomRef.current;
+    const nextZoom = computeNext(prevZoom);
+    if (nextZoom === prevZoom) return;
+    if (vp && canvas) {
+      const vpRect = vp.getBoundingClientRect();
+      const canvasRect = canvas.getBoundingClientRect();
+      const cx = vpRect.left + vp.clientLeft + vp.clientWidth / 2;
+      const cy = vpRect.top + vp.clientTop + vp.clientHeight / 2;
+      if (canvasRect.width > 0 && canvasRect.height > 0) {
+        zoomAnchorRef.current = {
+          normX: (cx - canvasRect.left) / canvasRect.width,
+          normY: (cy - canvasRect.top) / canvasRect.height,
+          clientX: cx,
+          clientY: cy,
+        };
+      }
+    }
+    zoomRef.current = nextZoom;
+    setZoom(nextZoom);
+  }, []);
 
   useEffect(() => {
     fitCanvasToViewport();
   }, [fitCanvasToViewport, imgLoadedVersion]);
 
-  // Zachování pozice pod kurzorem při zoomování pomocí Ctrl + kolečko myši
-  useLayoutEffect(() => {
-    const anchor = zoomAnchorRef.current;
-    if (!anchor) return;
-    zoomAnchorRef.current = null;
-    const vp = viewportRef.current;
-    const canvas = canvasRef.current;
-    if (!vp || !canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const targetLeft = rect.left + anchor.normX * rect.width;
-    const targetTop = rect.top + anchor.normY * rect.height;
-    vp.scrollLeft += targetLeft - anchor.clientX;
-    vp.scrollTop += targetTop - anchor.clientY;
-  }, [zoom]);
+  // Zavření otevřených popoverů lišty a nastavení kliknutím mimo nebo klávesou Escape
+  useEffect(() => {
+    if (!openPopover) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest(`[data-toolbar-popover="${openPopover}"]`)) {
+        return;
+      }
+      setOpenPopover(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenPopover(null);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openPopover]);
 
-  // Ovládání kolečka myši nad plátnem: Ctrl+kolečko (zoom ke kurzoru), Alt+kolečko (horizontální posun), kolečko (vertikální posun)
+  // Dynamické měření horní lišty: prvky, které se nevejdou, se přesunou do menu „Více“
+  const recalculateToolbarOverflow = useCallback(() => {
+    const bar = toolbarRef.current;
+    const leftCore = leftCoreRef.current;
+    if (!bar || !leftCore) return;
+
+    const order: Array<'save' | 'export' | 'upload' | 'zoom' | 'history' | 'copy'> = isEmbedMode
+      ? ['export', 'upload', 'zoom', 'history', 'copy']
+      : ['save', 'export', 'upload', 'zoom', 'history', 'copy'];
+
+    // Aktualizace reálně změřených šířek u aktuálně zobrazených prvků
+    for (const key of order) {
+      const el = overflowItemRefs.current[key];
+      if (el && el.offsetWidth > 0) {
+        cachedWidthsRef.current[key] = el.offsetWidth;
+      }
+    }
+
+    const barStyle = window.getComputedStyle(bar);
+    const padLeft = parseFloat(barStyle.paddingLeft) || 0;
+    const padRight = parseFloat(barStyle.paddingRight) || 0;
+    const available = Math.max(0, bar.clientWidth - padLeft - padRight);
+
+    const coreWidth = leftCore.scrollWidth;
+    const embedWidth =
+      isEmbedMode && embedActionsRef.current && embedActionsRef.current.offsetWidth > 0
+        ? embedActionsRef.current.offsetWidth + 8
+        : 0;
+    const itemGap = 6;
+    const sectionGap = 12;
+    const moreBtnWidth = 76;
+
+    const totalItemsWidth = order.reduce(
+      (sum, key) => sum + cachedWidthsRef.current[key] + itemGap,
+      0
+    );
+
+    if (coreWidth + embedWidth + sectionGap + totalItemsWidth <= available) {
+      setOverflowKeys((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+
+    // Něco se nevejde — rezervujeme místo pro tlačítko „Více“ a postupně skrýváme zprava/podle priority
+    const nextHidden: Array<'save' | 'export' | 'upload' | 'zoom' | 'history' | 'copy'> = [];
+    let usedWidth = coreWidth + embedWidth + sectionGap + totalItemsWidth + moreBtnWidth + itemGap;
+
+    for (const key of order) {
+      if (usedWidth <= available) break;
+      nextHidden.push(key);
+      usedWidth -= cachedWidthsRef.current[key] + itemGap;
+    }
+
+    setOverflowKeys((prev) => {
+      if (prev.length === nextHidden.length && prev.every((k, i) => k === nextHidden[i])) {
+        return prev;
+      }
+      return nextHidden;
+    });
+  }, [isEmbedMode]);
+
+  useLayoutEffect(() => {
+    recalculateToolbarOverflow();
+  }, [
+    recalculateToolbarOverflow,
+    activeTool,
+    selectedShape?.type,
+    selectedShape?.shapeKind,
+    captureCountdown,
+    activeFillColor,
+    isEmbedMode,
+    hostSaveEnabled,
+  ]);
+
+  useEffect(() => {
+    const bar = toolbarRef.current;
+    if (!bar) return;
+    let rafId = 0;
+    const observer = new ResizeObserver(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        recalculateToolbarOverflow();
+      });
+    });
+    observer.observe(bar);
+    window.addEventListener('resize', recalculateToolbarOverflow);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      observer.disconnect();
+      window.removeEventListener('resize', recalculateToolbarOverflow);
+    };
+  }, [recalculateToolbarOverflow]);
+
+  useEffect(() => {
+    if (overflowKeys.length === 0 && openPopover === 'more') {
+      setOpenPopover(null);
+    }
+    if (overflowKeys.includes('export') && openPopover === 'export') {
+      setOpenPopover(null);
+    }
+  }, [overflowKeys, openPopover]);
+
+  // Přesné udržení bodu pod kurzorem při přibližování a oddalování
+  useLayoutEffect(() => {
+    const vp = viewportRef.current;
+    const stage = stageRef.current;
+    const wrap = canvasWrapRef.current;
+    if (!vp || !stage || !wrap || !imageWidth || !imageHeight) return;
+
+    const w = Math.round(imageWidth * zoom);
+    const h = Math.round(imageHeight * zoom);
+    const vpW = vp.clientWidth;
+    const vpH = vp.clientHeight;
+    const anchor = zoomAnchorRef.current;
+
+    if (anchor) {
+      zoomAnchorRef.current = null;
+      centerStageOnLayoutRef.current = false;
+
+      const vpRect = vp.getBoundingClientRect();
+      const cursorX = anchor.clientX - (vpRect.left + vp.clientLeft);
+      const cursorY = anchor.clientY - (vpRect.top + vp.clientTop);
+
+      const desiredLeft = cursorX - anchor.normX * w;
+      const desiredTop = cursorY - anchor.normY * h;
+
+      const padLeft = Math.max(24, Math.round(desiredLeft));
+      const padTop = Math.max(24, Math.round(desiredTop));
+      const targetScrollLeft = Math.max(0, Math.round(padLeft - desiredLeft));
+      const targetScrollTop = Math.max(0, Math.round(padTop - desiredTop));
+
+      const padRight = Math.max(24, Math.round(vpW - (desiredLeft + w)));
+      const padBottom = Math.max(24, Math.round(vpH - (desiredTop + h)));
+
+      const stageW = Math.max(vpW, padLeft + w + padRight);
+      const stageH = Math.max(vpH, padTop + h + padBottom);
+
+      stage.style.width = `${stageW}px`;
+      stage.style.height = `${stageH}px`;
+      wrap.style.left = `${padLeft}px`;
+      wrap.style.top = `${padTop}px`;
+      vp.scrollLeft = targetScrollLeft;
+      vp.scrollTop = targetScrollTop;
+      return;
+    }
+
+    if (centerStageOnLayoutRef.current) {
+      centerStageOnLayoutRef.current = false;
+      applyCenteredStage(zoom);
+      return;
+    }
+
+    const curLeft = parseFloat(wrap.style.left) || 24;
+    const curTop = parseFloat(wrap.style.top) || 24;
+    stage.style.width = `${Math.max(vpW, curLeft + w + 24)}px`;
+    stage.style.height = `${Math.max(vpH, curTop + h + 24)}px`;
+  }, [zoom, imageWidth, imageHeight, applyCenteredStage]);
+
+  // Ovládání kolečka myši nad plátnem: kolečko (zoom ke kurzoru), Ctrl+kolečko (vertikální posun), Alt+kolečko (horizontální posun)
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
 
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        if (e.deltaY === 0) return;
-        const prevZoom = zoomRef.current;
-        const delta =
-          Math.abs(e.deltaY) < 40
-            ? Math.sign(-e.deltaY) *
-              Math.max(0.02, Math.min(0.35, Math.abs(e.deltaY * 0.004 * prevZoom)))
-            : e.deltaY < 0
-            ? ZOOM_STEP
-            : -ZOOM_STEP;
-        const nextZoom = Math.min(
-          MAX_ZOOM,
-          Math.max(MIN_ZOOM, Math.round((prevZoom + delta) * 100) / 100)
-        );
-        if (nextZoom === prevZoom) return;
-
-        const canvas = canvasRef.current;
-        if (canvas) {
-          const rect = canvas.getBoundingClientRect();
-          if (rect.width > 0 && rect.height > 0) {
-            zoomAnchorRef.current = {
-              normX: (e.clientX - rect.left) / rect.width,
-              normY: (e.clientY - rect.top) / rect.height,
-              clientX: e.clientX,
-              clientY: e.clientY,
-            };
-          }
-        }
-        zoomRef.current = nextZoom;
-        setZoom(nextZoom);
-        return;
-      }
-
       if (e.altKey) {
         e.preventDefault();
         const horizontalDelta =
@@ -415,11 +663,43 @@ export default function AnnotationEditor({
         return;
       }
 
-      if (e.deltaY !== 0 || e.deltaX !== 0) {
+      if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         if (e.deltaY !== 0) vp.scrollTop += e.deltaY;
         if (e.deltaX !== 0) vp.scrollLeft += e.deltaX;
+        return;
       }
+
+      e.preventDefault();
+      if (e.deltaY === 0) return;
+      const prevZoom = zoomRef.current;
+      const delta =
+        Math.abs(e.deltaY) < 40
+          ? Math.sign(-e.deltaY) *
+            Math.max(0.02, Math.min(0.35, Math.abs(e.deltaY * 0.004 * prevZoom)))
+          : e.deltaY < 0
+          ? ZOOM_STEP
+          : -ZOOM_STEP;
+      const nextZoom = Math.min(
+        MAX_ZOOM,
+        Math.max(MIN_ZOOM, Math.round((prevZoom + delta) * 100) / 100)
+      );
+      if (nextZoom === prevZoom) return;
+
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          zoomAnchorRef.current = {
+            normX: (e.clientX - rect.left) / rect.width,
+            normY: (e.clientY - rect.top) / rect.height,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          };
+        }
+      }
+      zoomRef.current = nextZoom;
+      setZoom(nextZoom);
     };
 
     vp.addEventListener('wheel', onWheel, { passive: false });
@@ -465,6 +745,62 @@ export default function AnnotationEditor({
     setSelectedShapeId(null);
     setEditingTextBoxId(null);
   }, [selectedShapeId, shapes, commitShapes]);
+
+  const moveShapeLayer = useCallback(
+    (shapeId: string, direction: LayerMoveDirection) => {
+      const idx = shapes.findIndex((s) => s.id === shapeId);
+      if (idx === -1 || shapes.length <= 1) return;
+
+      let targetIdx = idx;
+      switch (direction) {
+        case 'front':
+          targetIdx = shapes.length - 1;
+          break;
+        case 'forward':
+          targetIdx = Math.min(shapes.length - 1, idx + 1);
+          break;
+        case 'backward':
+          targetIdx = Math.max(0, idx - 1);
+          break;
+        case 'back':
+          targetIdx = 0;
+          break;
+      }
+
+      if (targetIdx === idx) return;
+
+      const next = [...shapes];
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      commitShapes(next, true);
+    },
+    [shapes, commitShapes]
+  );
+
+  const reorderShapeLayer = useCallback(
+    (draggedId: string, targetId: string, position: 'above' | 'below') => {
+      if (draggedId === targetId) return;
+      const fromIdx = shapes.findIndex((s) => s.id === draggedId);
+      const targetExists = shapes.some((s) => s.id === targetId);
+      if (fromIdx === -1 || !targetExists) return;
+
+      const next = [...shapes];
+      const [moved] = next.splice(fromIdx, 1);
+      const targetIdx = next.findIndex((s) => s.id === targetId);
+      if (targetIdx === -1) return;
+
+      // Vizuální seznam v panelu Prvky je obrácený ([...shapes].reverse()):
+      // „above“ = blíže k popředí (vyšší index v shapes), „below“ = blíže k pozadí (nižší index).
+      const insertIdx = position === 'above' ? targetIdx + 1 : targetIdx;
+      next.splice(insertIdx, 0, moved);
+
+      const unchanged = next.every((item, i) => item.id === shapes[i].id);
+      if (unchanged) return;
+
+      commitShapes(next, true);
+    },
+    [shapes, commitShapes]
+  );
 
   // Přednačtení obrázků vložených v textových polích pro synchronní vykreslení na Canvas
   useEffect(() => {
@@ -664,12 +1000,16 @@ export default function AnnotationEditor({
 
         if (isZoomIn) {
           e.preventDefault();
-          setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100));
+          zoomAroundViewportCenter((z) =>
+            Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100)
+          );
           return;
         }
         if (isZoomOut) {
           e.preventDefault();
-          setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100));
+          zoomAroundViewportCenter((z) =>
+            Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100)
+          );
           return;
         }
         if (isZoomReset) {
@@ -713,6 +1053,17 @@ export default function AnnotationEditor({
 
       if (isInputFocused) return;
 
+      if (
+        e.key === 'Enter' &&
+        activeTool === 'crop' &&
+        !hostSavePopoverOpen &&
+        target?.tagName !== 'BUTTON'
+      ) {
+        e.preventDefault();
+        handleApplyCropRef.current();
+        return;
+      }
+
       if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedShapeId) {
           e.preventDefault();
@@ -735,9 +1086,15 @@ export default function AnnotationEditor({
         e: 'eraser',
       };
       if (!e.ctrlKey && !e.metaKey && !e.altKey && map[key]) {
-        setActiveTool(map[key]);
-        if (map[key] !== 'crop') setCropRect(null);
-        if (map[key] !== 'select') setIsPanHandActive(false);
+        const nextTool = map[key];
+        setActiveTool(nextTool);
+        if (nextTool === 'crop' && imageWidth > 0 && imageHeight > 0) {
+          setCropAspectRatio(null);
+          setCropRect({ x: 0, y: 0, width: imageWidth, height: imageHeight });
+        } else if (nextTool !== 'crop') {
+          setCropRect(null);
+        }
+        if (nextTool !== 'select') setIsPanHandActive(false);
       }
     };
 
@@ -796,6 +1153,7 @@ export default function AnnotationEditor({
     hostSavePopoverOpen,
     hostSavePending,
     fitCanvasToViewport,
+    zoomAroundViewportCenter,
     handleDeleteSelected,
     handleUndo,
     handleRedo,
@@ -972,7 +1330,7 @@ export default function AnnotationEditor({
         id: `${activeTool}-${Date.now()}`,
         type: activeTool,
         color: activeTool === 'highlighter' ? (activeColor === '#0f172a' ? '#eab308' : activeColor) : activeColor,
-        strokeWidth: activeTool === 'highlighter' ? 18 : activeStrokeWidth,
+        strokeWidth: activeTool === 'highlighter' ? activeHighlighterWidth : activeStrokeWidth,
         scale: 1,
         points: [{ x, y }],
       });
@@ -1034,12 +1392,38 @@ export default function AnnotationEditor({
     if (interactionMode === 'cropping') {
       const sx = dragStartRef.current.x;
       const sy = dragStartRef.current.y;
-      setCropRect({
-        x: Math.min(sx, x),
-        y: Math.min(sy, y),
-        width: Math.abs(x - sx),
-        height: Math.abs(y - sy),
-      });
+      const rawW = Math.abs(x - sx);
+      const rawH = Math.abs(y - sy);
+      if (cropAspectRatio && cropAspectRatio > 0) {
+        const dirX = x >= sx ? 1 : -1;
+        const dirY = y >= sy ? 1 : -1;
+        const maxW = dirX > 0 ? imageWidth - sx : sx;
+        const maxH = dirY > 0 ? imageHeight - sy : sy;
+        let w = rawW;
+        let h = w / cropAspectRatio;
+        if (h > rawH && rawH > 0) {
+          h = rawH;
+          w = h * cropAspectRatio;
+        }
+        if (w > maxW) {
+          w = maxW;
+          h = w / cropAspectRatio;
+        }
+        if (h > maxH) {
+          h = maxH;
+          w = h * cropAspectRatio;
+        }
+        const cx = dirX > 0 ? sx : sx - w;
+        const cy = dirY > 0 ? sy : sy - h;
+        setCropRect({ x: cx, y: cy, width: w, height: h });
+      } else {
+        setCropRect({
+          x: Math.min(sx, x),
+          y: Math.min(sy, y),
+          width: rawW,
+          height: rawH,
+        });
+      }
       return;
     }
 
@@ -1317,8 +1701,166 @@ export default function AnnotationEditor({
     onReplaceImage(croppedUrl, cw, ch, snipTitle);
     onShapesChange(shiftedShapes);
     setCropRect(null);
+    setCropAspectRatio(null);
     setActiveTool('select');
     onNotify(`Obrázek oříznut na ${cw} × ${ch} px.`, 'success');
+  };
+  handleApplyCropRef.current = handleApplyCrop;
+
+  const applyCropAspectPreset = (ratio: number | null) => {
+    setCropAspectRatio(ratio);
+    if (ratio === null || imageWidth <= 0 || imageHeight <= 0) return;
+
+    const base: CropRect =
+      cropRect && cropRect.width >= 20 && cropRect.height >= 20
+        ? cropRect
+        : { x: 0, y: 0, width: imageWidth, height: imageHeight };
+
+    const centerX = base.x + base.width / 2;
+    const centerY = base.y + base.height / 2;
+
+    let nextW = base.width;
+    let nextH = nextW / ratio;
+    if (nextH > base.height) {
+      nextH = base.height;
+      nextW = nextH * ratio;
+    }
+    if (nextW > imageWidth) {
+      nextW = imageWidth;
+      nextH = nextW / ratio;
+    }
+    if (nextH > imageHeight) {
+      nextH = imageHeight;
+      nextW = nextH * ratio;
+    }
+    nextW = Math.max(20, Math.min(imageWidth, nextW));
+    nextH = Math.max(20, Math.min(imageHeight, nextH));
+
+    const nextX = Math.max(0, Math.min(imageWidth - nextW, centerX - nextW / 2));
+    const nextY = Math.max(0, Math.min(imageHeight - nextH, centerY - nextH / 2));
+    setCropRect({ x: nextX, y: nextY, width: nextW, height: nextH });
+  };
+
+  type CropHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'move';
+
+  const startCropHandleDrag = (
+    e: React.PointerEvent<HTMLElement>,
+    handle: CropHandle
+  ) => {
+    if (e.button !== 0 || !cropRect) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const orig: CropRect = { ...cropRect };
+    const MIN_CROP = 20;
+    const curZoom = zoomRef.current || 1;
+    const ratio = cropAspectRatio;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startClientX) / curZoom;
+      const dy = (ev.clientY - startClientY) / curZoom;
+
+      if (handle === 'move') {
+        const w = orig.width;
+        const h = orig.height;
+        const nextLeft = Math.max(0, Math.min(imageWidth - w, orig.x + dx));
+        const nextTop = Math.max(0, Math.min(imageHeight - h, orig.y + dy));
+        setCropRect({ x: nextLeft, y: nextTop, width: w, height: h });
+        return;
+      }
+
+      if (ratio && ratio > 0) {
+        const origRight = orig.x + orig.width;
+        const origBottom = orig.y + orig.height;
+        const centerX = orig.x + orig.width / 2;
+        const centerY = orig.y + orig.height / 2;
+        const minW = Math.max(MIN_CROP, MIN_CROP * ratio);
+        const minH = minW / ratio;
+
+        if (handle === 'e' || handle === 'w') {
+          const anchorX = handle === 'e' ? orig.x : origRight;
+          const maxWByX = handle === 'e' ? imageWidth - orig.x : origRight;
+          const maxWByY = Math.min(centerY, imageHeight - centerY) * 2 * ratio;
+          const maxW = Math.max(minW, Math.min(maxWByX, maxWByY));
+          const rawW = handle === 'e' ? orig.width + dx : orig.width - dx;
+          const w = Math.max(minW, Math.min(maxW, rawW));
+          const h = w / ratio;
+          const x = handle === 'e' ? anchorX : anchorX - w;
+          const y = Math.max(0, Math.min(imageHeight - h, centerY - h / 2));
+          setCropRect({ x, y, width: w, height: h });
+          return;
+        }
+
+        if (handle === 'n' || handle === 's') {
+          const anchorY = handle === 's' ? orig.y : origBottom;
+          const maxHByY = handle === 's' ? imageHeight - orig.y : origBottom;
+          const maxHByX = (Math.min(centerX, imageWidth - centerX) * 2) / ratio;
+          const maxH = Math.max(minH, Math.min(maxHByY, maxHByX));
+          const rawH = handle === 's' ? orig.height + dy : orig.height - dy;
+          const h = Math.max(minH, Math.min(maxH, rawH));
+          const w = h * ratio;
+          const y = handle === 's' ? anchorY : anchorY - h;
+          const x = Math.max(0, Math.min(imageWidth - w, centerX - w / 2));
+          setCropRect({ x, y, width: w, height: h });
+          return;
+        }
+
+        // Rohový úchyt se zamčeným poměrem stran
+        const anchorX = handle.includes('w') ? origRight : orig.x;
+        const anchorY = handle.includes('n') ? origBottom : orig.y;
+        const maxWByX = handle.includes('w') ? origRight : imageWidth - orig.x;
+        const maxHByY = handle.includes('n') ? origBottom : imageHeight - orig.y;
+        const maxW = Math.max(minW, Math.min(maxWByX, maxHByY * ratio));
+
+        const targetW = handle.includes('w') ? orig.width - dx : orig.width + dx;
+        const targetH = handle.includes('n') ? orig.height - dy : orig.height + dy;
+        const useWidth = Math.abs(targetW - orig.width) >= Math.abs(targetH * ratio - orig.width);
+        const w = Math.max(minW, Math.min(maxW, useWidth ? targetW : targetH * ratio));
+        const h = w / ratio;
+
+        const x = handle.includes('w') ? anchorX - w : anchorX;
+        const y = handle.includes('n') ? anchorY - h : anchorY;
+        setCropRect({ x, y, width: w, height: h });
+        return;
+      }
+
+      let left = orig.x;
+      let top = orig.y;
+      let right = orig.x + orig.width;
+      let bottom = orig.y + orig.height;
+
+      if (handle.includes('w')) {
+        left = Math.max(0, Math.min(right - MIN_CROP, orig.x + dx));
+      }
+      if (handle.includes('e')) {
+        right = Math.min(imageWidth, Math.max(left + MIN_CROP, orig.x + orig.width + dx));
+      }
+      if (handle.includes('n')) {
+        top = Math.max(0, Math.min(bottom - MIN_CROP, orig.y + dy));
+      }
+      if (handle.includes('s')) {
+        bottom = Math.min(imageHeight, Math.max(top + MIN_CROP, orig.y + orig.height + dy));
+      }
+
+      setCropRect({
+        x: left,
+        y: top,
+        width: Math.max(MIN_CROP, right - left),
+        height: Math.max(MIN_CROP, bottom - top),
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const updateSelectedShape = (patch: Partial<AnnotationShape>) => {
@@ -1517,11 +2059,114 @@ export default function AnnotationEditor({
         if (file) handleFileImport(file);
       }}
     >
-      {/* Horní kontextová lišta editoru */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-white border-b border-slate-200 shrink-0">
-        <div className="flex items-center gap-3 flex-wrap">
+      {/* Horní kontextová lišta editoru — pevná výška 48 px, jeden řádek bez poskakování plátna */}
+      <div
+        ref={toolbarRef}
+        className="h-12 px-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 flex-nowrap"
+      >
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <div ref={leftCoreRef} className="flex items-center gap-2 shrink-0">
+            {/* Sloučené tlačítko Nový + zpoždění úplně vlevo před barvami */}
+            <div data-toolbar-popover="delay" className="relative flex items-center shrink-0">
+              <div className="inline-flex items-stretch rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenPopover(null);
+                    onSystemCapture();
+                  }}
+                  title={
+                    captureCountdown !== null
+                      ? 'Kliknutím zrušíte odpočet (nebo stiskněte Esc)'
+                      : captureDelay > 0
+                      ? `Zachytit obrazovku se zpožděním ${captureDelay} s`
+                      : 'Zachytit obrazovku okamžitě'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    onCaptureDelayChange ? 'rounded-l-lg' : 'rounded-lg'
+                  } ${
+                    captureCountdown !== null
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : 'bg-blue-600 hover:bg-blue-700'
+                  }`}
+                >
+                  {captureCountdown !== null ? (
+                    <>
+                      <span className="w-2 h-2 rounded-full bg-white animate-pulse" aria-hidden="true" />
+                      <span className="font-mono tabular-nums">Fotím za {captureCountdown} s</span>
+                      <X className="w-3.5 h-3.5 opacity-85" />
+                    </>
+                  ) : (
+                    <>
+                      <Camera className="w-3.5 h-3.5 shrink-0" />
+                      <span>Nový</span>
+                    </>
+                  )}
+                </button>
+
+              {onCaptureDelayChange && (
+                <button
+                  type="button"
+                  disabled={captureCountdown !== null}
+                  onClick={() =>
+                    setOpenPopover((cur) => (cur === 'delay' ? null : 'delay'))
+                  }
+                  aria-haspopup="menu"
+                  aria-expanded={openPopover === 'delay'}
+                  aria-label={`Zpoždění snímku: ${captureDelay} sekund`}
+                  title="Nastavit zpoždění snímku (pro zachycení tooltipů a hover stavů)"
+                  className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-white border-l transition-colors whitespace-nowrap shrink-0 rounded-r-lg cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                    captureCountdown !== null
+                      ? 'bg-amber-600 border-amber-500/50'
+                      : 'bg-blue-600 hover:bg-blue-700 border-blue-500/60'
+                  }`}
+                >
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span className="font-mono tabular-nums">{captureDelay}s</span>
+                  <ChevronDown className="w-3 h-3 opacity-80 shrink-0" />
+                </button>
+              )}
+            </div>
+
+            {onCaptureDelayChange && openPopover === 'delay' && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full mt-1.5 w-44 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
+              >
+                <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
+                  Zpoždění snímku
+                </div>
+                {CAPTURE_DELAY_OPTIONS.map((sec) => {
+                  const active = captureDelay === sec;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      onClick={() => {
+                        onCaptureDelayChange(sec);
+                        setOpenPopover(null);
+                      }}
+                      className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : 'text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>{sec === 0 ? 'Okamžitě' : `Za ${sec} sekund`}</span>
+                      <span className="font-mono tabular-nums text-[11px] opacity-80">{sec} s</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="h-5 w-px bg-slate-200 shrink-0" />
+
           {/* Barvy */}
-          <div className="flex items-center gap-1.5" role="group" aria-label="Výběr barvy">
+          <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Výběr barvy">
             {PALETTE.map((c) => {
               const isCurrent =
                 selectedShape && selectedShape.type !== 'blur'
@@ -1538,7 +2183,7 @@ export default function AnnotationEditor({
                       updateSelectedShape({ color: c.hex });
                     }
                   }}
-                  className={`w-6 h-6 rounded-md border transition-transform cursor-pointer ${
+                  className={`w-5 h-5 rounded-md border transition-transform cursor-pointer shrink-0 ${
                     isCurrent
                       ? 'scale-110 ring-2 ring-blue-600 ring-offset-1 border-white'
                       : 'border-slate-300 hover:scale-105'
@@ -1550,12 +2195,12 @@ export default function AnnotationEditor({
             })}
           </div>
 
-          <div className="h-5 w-px bg-slate-200" />
+          <div className="h-5 w-px bg-slate-200 shrink-0" />
 
-          {/* Kontextové volby podle aktivního nebo vybraného nástroje */}
+          {/* Kontextové volby podle aktivního nebo vybraného nástroje (kompaktní, 1 řádek) */}
           {activeTool === 'blur' || selectedShape?.type === 'blur' ? (
-            <div className="flex items-center gap-2">
-              <div className="flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
@@ -1564,7 +2209,7 @@ export default function AnnotationEditor({
                       updateSelectedShape({ blurMode: 'gaussian' });
                     }
                   }}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     (selectedShape?.type === 'blur' ? selectedShape.blurMode ?? 'gaussian' : activeBlurMode) ===
                     'gaussian'
                       ? 'bg-white text-slate-900 shadow-xs'
@@ -1581,7 +2226,7 @@ export default function AnnotationEditor({
                       updateSelectedShape({ blurMode: 'pixelate' });
                     }
                   }}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`px-2 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     (selectedShape?.type === 'blur' ? selectedShape.blurMode ?? 'gaussian' : activeBlurMode) ===
                     'pixelate'
                       ? 'bg-white text-slate-900 shadow-xs'
@@ -1591,139 +2236,155 @@ export default function AnnotationEditor({
                   Mozaika
                 </button>
               </div>
-              <div className="flex items-center gap-1">
-                {BLUR_STEPS.map((step) => {
-                  const active =
-                    (selectedShape?.type === 'blur'
-                      ? selectedShape.blurRadius ?? 6
-                      : activeBlurRadius) === step;
-                  return (
-                    <button
-                      key={step}
-                      type="button"
-                      onClick={() => {
-                        setActiveBlurRadius(step);
-                        if (selectedShape?.type === 'blur') {
-                          updateSelectedShape({ blurRadius: step });
-                        }
-                      }}
-                      className={`px-2 py-1 text-xs font-mono tabular-nums rounded-md border transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      {step}px
-                    </button>
-                  );
-                })}
-              </div>
+              <CompactPresetSlider
+                popoverId="blur"
+                isOpen={openPopover === 'blur'}
+                onOpenChange={(next) => setOpenPopover(next ? 'blur' : null)}
+                label="Síla"
+                ariaLabel="Síla rozmazání"
+                popoverTitle="Síla rozmazání"
+                value={
+                  selectedShape?.type === 'blur'
+                    ? selectedShape.blurRadius ?? 6
+                    : activeBlurRadius
+                }
+                presets={BLUR_STEPS}
+                min={2}
+                max={24}
+                step={1}
+                previewKind="blur"
+                onPresetSelect={(next) => {
+                  setActiveBlurRadius(next);
+                  if (selectedShape?.type === 'blur') {
+                    updateSelectedShape({ blurRadius: next });
+                  }
+                }}
+                onDragStart={() => {
+                  if (selectedShape?.type === 'blur') {
+                    snapshotBeforeMoveRef.current = shapes;
+                  }
+                }}
+                onChange={(next) => {
+                  setActiveBlurRadius(next);
+                  if (selectedShape?.type === 'blur') {
+                    onShapesChange(
+                      shapes.map((s) =>
+                        s.id === selectedShape.id ? { ...s, blurRadius: next } : s
+                      )
+                    );
+                  }
+                }}
+                onDragEnd={() => {
+                  if (selectedShape?.type === 'blur' && snapshotBeforeMoveRef.current) {
+                    setHistoryPast((prev) => [
+                      ...prev.slice(-39),
+                      snapshotBeforeMoveRef.current!,
+                    ]);
+                    setHistoryFuture([]);
+                    snapshotBeforeMoveRef.current = null;
+                  }
+                }}
+              />
             </div>
           ) : activeTool === 'crop' ? (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-slate-600 font-mono tabular-nums">
-                {cropRect && cropRect.width >= 10
-                  ? `${Math.round(cropRect.width)} × ${Math.round(cropRect.height)} px`
-                  : 'Táhněte na plátně pro výběr oblasti'}
-              </span>
-              <button
-                type="button"
-                onClick={handleApplyCrop}
-                disabled={!cropRect || cropRect.width < 20 || cropRect.height < 20}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Check className="w-3.5 h-3.5" />
-                Použít ořez
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCropRect(null);
-                  setActiveTool('select');
-                }}
-                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-              >
-                Zrušit
-              </button>
-            </div>
-          ) : activeTool === 'textbox' || selectedShape?.type === 'textbox' ? (
-            <div className="flex items-center gap-2 flex-wrap" role="group" aria-label="Velikost písma">
-              <span className="text-xs text-slate-500">Velikost textu</span>
-              <div className="inline-flex items-center gap-0.5 bg-slate-100 rounded-lg p-0.5 border border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const current = selectedShape?.type === 'textbox' ? selectedShape.fontSize ?? 15 : activeFontSize;
-                    const next = Math.max(10, current - 2);
-                    setActiveFontSize(next);
-                    if (selectedShape?.type === 'textbox') {
-                      updateSelectedShape({ fontSize: next });
-                    }
-                  }}
-                  title="Zmenšit text"
-                  className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
-                >
-                  <Minus className="w-3.5 h-3.5" />
-                </button>
-                <span className="px-1.5 text-xs font-mono tabular-nums text-slate-900">
-                  {selectedShape?.type === 'textbox' ? selectedShape.fontSize ?? 15 : activeFontSize}px
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const current = selectedShape?.type === 'textbox' ? selectedShape.fontSize ?? 15 : activeFontSize;
-                    const next = Math.min(72, current + 2);
-                    setActiveFontSize(next);
-                    if (selectedShape?.type === 'textbox') {
-                      updateSelectedShape({ fontSize: next });
-                    }
-                  }}
-                  title="Zvětšit text"
-                  className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="hidden sm:flex items-center gap-1">
-                {[13, 16, 22, 30, 40].map((size) => {
-                  const current = selectedShape?.type === 'textbox' ? selectedShape.fontSize ?? 15 : activeFontSize;
-                  const isActive = current === size;
+            <div className="flex items-center gap-1.5 shrink-0" role="group" aria-label="Poměr stran ořezu">
+              <span className="text-xs text-slate-500 hidden xl:inline whitespace-nowrap">Poměr</span>
+              <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200 gap-0.5 shrink-0">
+                {CROP_ASPECT_PRESETS.map((preset) => {
+                  const isActive =
+                    preset.ratio === null
+                      ? cropAspectRatio === null
+                      : cropAspectRatio !== null && Math.abs(cropAspectRatio - preset.ratio) < 0.001;
                   return (
                     <button
-                      key={size}
+                      key={preset.id}
                       type="button"
-                      onClick={() => {
-                        setActiveFontSize(size);
-                        if (selectedShape?.type === 'textbox') {
-                          updateSelectedShape({ fontSize: size });
-                        }
-                      }}
-                      className={`px-2 py-1 text-xs font-mono tabular-nums rounded-md border transition-colors cursor-pointer ${
+                      aria-pressed={isActive}
+                      onClick={() => applyCropAspectPreset(preset.ratio)}
+                      className={`px-2 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                         isActive
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      {size}px
+                      {preset.label}
                     </button>
                   );
                 })}
               </div>
+              <span className="text-xs text-slate-600 font-mono tabular-nums whitespace-nowrap ml-1">
+                {cropRect && cropRect.width >= 10
+                  ? `${Math.round(cropRect.width)} × ${Math.round(cropRect.height)} px`
+                  : ''}
+              </span>
             </div>
+          ) : activeTool === 'textbox' || selectedShape?.type === 'textbox' ? (
+            (() => {
+              const curFontSize =
+                selectedShape?.type === 'textbox' ? selectedShape.fontSize ?? 15 : activeFontSize;
+              return (
+                <CompactPresetSlider
+                  popoverId="font"
+                  isOpen={openPopover === 'font'}
+                  onOpenChange={(next) => setOpenPopover(next ? 'font' : null)}
+                  label="Písmo"
+                  ariaLabel="Velikost písma"
+                  popoverTitle="Velikost písma"
+                  value={curFontSize}
+                  presets={FONT_SIZE_PRESETS}
+                  min={10}
+                  max={72}
+                  step={1}
+                  previewKind="font"
+                  onPresetSelect={(next) => {
+                    setActiveFontSize(next);
+                    if (selectedShape?.type === 'textbox') {
+                      updateSelectedShape({ fontSize: next });
+                    }
+                  }}
+                  onDragStart={() => {
+                    if (selectedShape?.type === 'textbox') {
+                      snapshotBeforeMoveRef.current = shapes;
+                    }
+                  }}
+                  onChange={(next) => {
+                    setActiveFontSize(next);
+                    if (selectedShape?.type === 'textbox') {
+                      onShapesChange(
+                        shapes.map((s) =>
+                          s.id === selectedShape.id ? { ...s, fontSize: next } : s
+                        )
+                      );
+                    }
+                  }}
+                  onDragEnd={() => {
+                    if (selectedShape?.type === 'textbox' && snapshotBeforeMoveRef.current) {
+                      setHistoryPast((prev) => [
+                        ...prev.slice(-39),
+                        snapshotBeforeMoveRef.current!,
+                      ]);
+                      setHistoryFuture([]);
+                      snapshotBeforeMoveRef.current = null;
+                    }
+                  }}
+                />
+              );
+            })()
           ) : activeTool === 'rect' || selectedShape?.type === 'rect' ? (
             (() => {
               const selRect = selectedShape?.type === 'rect' ? selectedShape : null;
               const currentKind: RectShapeKind = selRect ? selRect.shapeKind ?? 'rect' : activeShapeKind;
               const currentFillColor = selRect ? selRect.fillColor ?? null : activeFillColor;
               const currentFillOpacity = selRect ? selRect.fillOpacity ?? 0.25 : activeFillOpacity;
+              const currentStrokeWidth = selRect ? selRect.strokeWidth : activeStrokeWidth;
               const currentArrowStart = selRect ? Boolean(selRect.lineArrowStart) : activeLineArrowStart;
               const currentArrowEnd = selRect ? Boolean(selRect.lineArrowEnd) : activeLineArrowEnd;
 
               return (
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  {/* Přepínač 5 základních tvarů */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {/* Kompaktní přepínač 5 základních tvarů (ikonky + tooltipy) */}
                   <div
-                    className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200 gap-0.5"
+                    className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200 gap-0.5 shrink-0"
                     role="group"
                     aria-label="Typ tvaru"
                   >
@@ -1747,22 +2408,20 @@ export default function AnnotationEditor({
                               );
                             }
                           }}
-                          className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                          className={`p-1.5 rounded-md transition-colors cursor-pointer shrink-0 ${
                             isActive
                               ? 'bg-white text-slate-900 shadow-xs'
                               : 'text-slate-600 hover:text-slate-900'
                           }`}
                         >
                           {renderShapeKindIcon(opt.id)}
-                          <span className="hidden xl:inline">{opt.label}</span>
                         </button>
                       );
                     })}
                   </div>
 
                   {currentKind === 'line' ? (
-                    <div className="flex items-center gap-1" role="group" aria-label="Šipky na koncích čáry">
-                      <span className="text-xs text-slate-500 mr-0.5">Šipky</span>
+                    <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Šipky na koncích čáry">
                       <button
                         type="button"
                         onClick={() => {
@@ -1770,15 +2429,15 @@ export default function AnnotationEditor({
                           setActiveLineArrowStart(next);
                           if (selRect) updateSelectedShape({ lineArrowStart: next });
                         }}
-                        title="Přidat/odebrat šipku vlevo (začátek čáry)"
+                        title="Šipka vlevo (začátek čáry)"
                         aria-pressed={currentArrowStart}
-                        className={`px-2 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                        className={`px-2 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                           currentArrowStart
                             ? 'bg-slate-900 text-white border-slate-900'
                             : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                         }`}
                       >
-                        ← Vlevo
+                        ←
                       </button>
                       <button
                         type="button"
@@ -1787,169 +2446,229 @@ export default function AnnotationEditor({
                           setActiveLineArrowEnd(next);
                           if (selRect) updateSelectedShape({ lineArrowEnd: next });
                         }}
-                        title="Přidat/odebrat šipku vpravo (konec čáry)"
+                        title="Šipka vpravo (konec čáry)"
                         aria-pressed={currentArrowEnd}
-                        className={`px-2 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                        className={`px-2 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                           currentArrowEnd
                             ? 'bg-slate-900 text-white border-slate-900'
                             : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                         }`}
                       >
-                        Vpravo →
+                        →
                       </button>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-1.5 flex-wrap" role="group" aria-label="Výplň tvaru">
-                      <span className="text-xs text-slate-500">Výplň</span>
+                    /* Popover Výplň */
+                    <div data-toolbar-popover="fill" className="relative shrink-0">
                       <button
                         type="button"
-                        title="Bez výplně"
-                        aria-label="Bez výplně"
-                        aria-pressed={!currentFillColor}
-                        onClick={() => {
-                          setActiveFillColor(null);
-                          if (selRect) updateSelectedShape({ fillColor: null });
-                        }}
-                        className={`w-6 h-6 rounded-md border flex items-center justify-center bg-white transition-transform cursor-pointer ${
-                          !currentFillColor
-                            ? 'ring-2 ring-blue-600 ring-offset-1 border-slate-400 text-slate-900'
-                            : 'border-slate-300 text-slate-400 hover:text-slate-700'
+                        onClick={() => setOpenPopover((cur) => (cur === 'fill' ? null : 'fill'))}
+                        aria-haspopup="dialog"
+                        aria-expanded={openPopover === 'fill'}
+                        title="Nastavit barvu a průhlednost výplně"
+                        className={`inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          openPopover === 'fill'
+                            ? 'bg-slate-100 text-slate-900 border-slate-300'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                         }`}
                       >
-                        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-                          <line x1="2.5" y1="13.5" x2="13.5" y2="2.5" className="text-rose-500" />
-                        </svg>
-                      </button>
-                      {PALETTE.map((c) => {
-                        const isFillSel = currentFillColor === c.hex;
-                        return (
-                          <button
-                            key={`fill-${c.hex}`}
-                            type="button"
-                            title={`Výplň: ${c.name}`}
-                            aria-label={`Výplň ${c.name}`}
-                            onClick={() => {
-                              setActiveFillColor(c.hex);
-                              const nextOp = currentFillOpacity > 0 ? currentFillOpacity : 0.25;
-                              setActiveFillOpacity(nextOp);
-                              if (selRect) {
-                                updateSelectedShape({ fillColor: c.hex, fillOpacity: nextOp });
-                              }
-                            }}
-                            className={`w-5 h-5 rounded-md border transition-transform cursor-pointer ${
-                              isFillSel
-                                ? 'scale-110 ring-2 ring-blue-600 ring-offset-1 border-white'
-                                : 'border-slate-300 hover:scale-105'
-                            }`}
-                            style={{ backgroundColor: c.hex }}
+                        {currentFillColor ? (
+                          <span
+                            className="w-3.5 h-3.5 rounded-xs border border-black/15 shrink-0"
+                            style={{ backgroundColor: currentFillColor }}
                           />
-                        );
-                      })}
-                      <label
-                        title="Vlastní barva výplně"
-                        className="w-5 h-5 rounded-md border border-slate-300 overflow-hidden cursor-pointer relative shrink-0"
-                        style={{
-                          background: currentFillColor ?? 'conic-gradient(#ef4444, #eab308, #16a34a, #2563eb, #ef4444)',
-                        }}
-                      >
-                        <input
-                          type="color"
-                          aria-label="Vlastní barva výplně"
-                          value={currentFillColor ?? activeColor}
-                          onChange={(e) => {
-                            const hex = e.target.value;
-                            const nextOp = currentFillOpacity > 0 ? currentFillOpacity : 0.25;
-                            setActiveFillColor(hex);
-                            setActiveFillOpacity(nextOp);
-                            if (selRect) {
-                              onShapesChange(
-                                shapes.map((s) =>
-                                  s.id === selRect.id
-                                    ? { ...s, fillColor: hex, fillOpacity: nextOp }
-                                    : s
-                                )
-                              );
-                            }
-                          }}
-                          className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
-                        />
-                      </label>
-                      {currentFillColor && (
-                        <div className="flex items-center gap-1.5 ml-1">
-                          <input
-                            type="range"
-                            min={5}
-                            max={100}
-                            step={5}
-                            aria-label="Průhlednost výplně"
-                            title="Průhlednost výplně"
-                            value={Math.round(currentFillOpacity * 100)}
-                            onPointerDown={() => {
-                              if (selRect) snapshotBeforeMoveRef.current = shapes;
-                            }}
-                            onChange={(e) => {
-                              const op = Math.max(0.05, Math.min(1, Number(e.target.value) / 100));
-                              setActiveFillOpacity(op);
-                              if (selRect) {
-                                onShapesChange(
-                                  shapes.map((s) =>
-                                    s.id === selRect.id ? { ...s, fillOpacity: op } : s
-                                  )
-                                );
-                              }
-                            }}
-                            onPointerUp={() => {
-                              if (selRect && snapshotBeforeMoveRef.current) {
-                                setHistoryPast((prev) => [
-                                  ...prev.slice(-39),
-                                  snapshotBeforeMoveRef.current!,
-                                ]);
-                                setHistoryFuture([]);
-                                snapshotBeforeMoveRef.current = null;
-                              }
-                            }}
-                            className="w-16 accent-blue-600 cursor-pointer"
-                          />
-                          <span className="text-xs font-mono tabular-nums text-slate-700 w-9">
+                        ) : (
+                          <span className="w-3.5 h-3.5 rounded-xs border border-slate-300 bg-white flex items-center justify-center shrink-0">
+                            <span className="block w-3 h-[1.5px] bg-rose-500 -rotate-45" />
+                          </span>
+                        )}
+                        <span>Výplň</span>
+                        {currentFillColor && (
+                          <span className="font-mono tabular-nums text-[11px] text-slate-500">
                             {Math.round(currentFillOpacity * 100)}%
                           </span>
+                        )}
+                        <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                      </button>
+
+                      {openPopover === 'fill' && (
+                        <div
+                          role="dialog"
+                          aria-label="Nastavení výplně tvaru"
+                          className="absolute left-0 top-full mt-1.5 w-60 bg-white border border-slate-200 rounded-xl shadow-lg p-3 z-50 space-y-3"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-semibold text-slate-900">Výplň tvaru</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveFillColor(null);
+                                if (selRect) updateSelectedShape({ fillColor: null });
+                              }}
+                              className={`text-[11px] font-medium cursor-pointer ${
+                                !currentFillColor
+                                  ? 'text-blue-600'
+                                  : 'text-slate-500 hover:text-slate-900'
+                              }`}
+                            >
+                              Bez výplně
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {PALETTE.map((c) => {
+                              const isFillSel = currentFillColor === c.hex;
+                              return (
+                                <button
+                                  key={`fill-pop-${c.hex}`}
+                                  type="button"
+                                  title={`Výplň: ${c.name}`}
+                                  aria-label={`Výplň ${c.name}`}
+                                  onClick={() => {
+                                    setActiveFillColor(c.hex);
+                                    const nextOp = currentFillOpacity > 0 ? currentFillOpacity : 0.25;
+                                    setActiveFillOpacity(nextOp);
+                                    if (selRect) {
+                                      updateSelectedShape({ fillColor: c.hex, fillOpacity: nextOp });
+                                    }
+                                  }}
+                                  className={`w-6 h-6 rounded-md border transition-transform cursor-pointer ${
+                                    isFillSel
+                                      ? 'scale-110 ring-2 ring-blue-600 ring-offset-1 border-white'
+                                      : 'border-slate-300 hover:scale-105'
+                                  }`}
+                                  style={{ backgroundColor: c.hex }}
+                                />
+                              );
+                            })}
+                            <label
+                              title="Vlastní barva výplně"
+                              className="w-6 h-6 rounded-md border border-slate-300 overflow-hidden cursor-pointer relative shrink-0"
+                              style={{
+                                background:
+                                  currentFillColor ??
+                                  'conic-gradient(#ef4444, #eab308, #16a34a, #2563eb, #ef4444)',
+                              }}
+                            >
+                              <input
+                                type="color"
+                                aria-label="Vlastní barva výplně"
+                                value={currentFillColor ?? activeColor}
+                                onChange={(e) => {
+                                  const hex = e.target.value;
+                                  const nextOp = currentFillOpacity > 0 ? currentFillOpacity : 0.25;
+                                  setActiveFillColor(hex);
+                                  setActiveFillOpacity(nextOp);
+                                  if (selRect) {
+                                    onShapesChange(
+                                      shapes.map((s) =>
+                                        s.id === selRect.id
+                                          ? { ...s, fillColor: hex, fillOpacity: nextOp }
+                                          : s
+                                      )
+                                    );
+                                  }
+                                }}
+                                className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-600">Krytí výplně</span>
+                              <span className="font-mono tabular-nums text-slate-900">
+                                {Math.round(currentFillOpacity * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={5}
+                              max={100}
+                              step={5}
+                              disabled={!currentFillColor}
+                              aria-label="Průhlednost výplně"
+                              value={Math.round(currentFillOpacity * 100)}
+                              onPointerDown={() => {
+                                if (selRect) snapshotBeforeMoveRef.current = shapes;
+                              }}
+                              onChange={(e) => {
+                                const op = Math.max(0.05, Math.min(1, Number(e.target.value) / 100));
+                                setActiveFillOpacity(op);
+                                if (selRect) {
+                                  onShapesChange(
+                                    shapes.map((s) =>
+                                      s.id === selRect.id ? { ...s, fillOpacity: op } : s
+                                    )
+                                  );
+                                }
+                              }}
+                              onPointerUp={() => {
+                                if (selRect && snapshotBeforeMoveRef.current) {
+                                  setHistoryPast((prev) => [
+                                    ...prev.slice(-39),
+                                    snapshotBeforeMoveRef.current!,
+                                  ]);
+                                  setHistoryFuture([]);
+                                  snapshotBeforeMoveRef.current = null;
+                                }
+                              }}
+                              className="w-full accent-blue-600 cursor-pointer disabled:opacity-40"
+                            />
+                          </div>
                         </div>
                       )}
                     </div>
                   )}
 
-                  <div className="h-5 w-px bg-slate-200" />
-
-                  <div className="flex items-center gap-1" role="group" aria-label="Tloušťka čáry">
-                    <span className="text-xs text-slate-500 mr-0.5">Obrys</span>
-                    {[2, 4, 6, 8].map((w) => {
-                      const isActive = selRect
-                        ? selRect.strokeWidth === w
-                        : activeStrokeWidth === w;
-                      return (
-                        <button
-                          key={w}
-                          type="button"
-                          onClick={() => {
-                            setActiveStrokeWidth(w);
-                            if (selRect) updateSelectedShape({ strokeWidth: w });
-                          }}
-                          className={`px-2 py-1 text-xs font-mono tabular-nums rounded-md border transition-colors cursor-pointer ${
-                            isActive
-                              ? 'bg-slate-900 text-white border-slate-900'
-                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                          }`}
-                        >
-                          {w}px
-                        </button>
-                      );
-                    })}
-                  </div>
+                  {/* Obrys: 3 předvolby + rozbalovací posuvník */}
+                  <CompactPresetSlider
+                    popoverId="stroke"
+                    isOpen={openPopover === 'stroke'}
+                    onOpenChange={(next) => setOpenPopover(next ? 'stroke' : null)}
+                    label="Obrys"
+                    ariaLabel="Tloušťka obrysu"
+                    popoverTitle="Tloušťka obrysu"
+                    value={currentStrokeWidth}
+                    presets={STROKE_PRESETS}
+                    min={1}
+                    max={20}
+                    step={1}
+                    previewKind="stroke"
+                    previewColor={selRect ? selRect.color : activeColor}
+                    onPresetSelect={(next) => {
+                      setActiveStrokeWidth(next);
+                      if (selRect) updateSelectedShape({ strokeWidth: next });
+                    }}
+                    onDragStart={() => {
+                      if (selRect) snapshotBeforeMoveRef.current = shapes;
+                    }}
+                    onChange={(next) => {
+                      setActiveStrokeWidth(next);
+                      if (selRect) {
+                        onShapesChange(
+                          shapes.map((s) =>
+                            s.id === selRect.id ? { ...s, strokeWidth: next } : s
+                          )
+                        );
+                      }
+                    }}
+                    onDragEnd={() => {
+                      if (selRect && snapshotBeforeMoveRef.current) {
+                        setHistoryPast((prev) => [
+                          ...prev.slice(-39),
+                          snapshotBeforeMoveRef.current!,
+                        ]);
+                        setHistoryFuture([]);
+                        snapshotBeforeMoveRef.current = null;
+                      }
+                    }}
+                  />
                 </div>
               );
             })()
           ) : (
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 shrink-0">
               {activeTool === 'select' && (
                 <>
                   <button
@@ -1958,93 +2677,186 @@ export default function AnnotationEditor({
                       setIsPanHandActive((v) => !v);
                       setEditingTextBoxId(null);
                     }}
-                    title="Ručka pro posun celého obrázku po plátně (když je plátno přiblížené; mimo objekty funguje posun tažením vždy)"
+                    title="Ručka pro posun celého obrázku po plátně (mimo objekty funguje posun tažením vždy)"
                     aria-pressed={isPanHandActive}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                       isPanHandActive
                         ? 'bg-blue-600 text-white border-blue-600'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                     }`}
                   >
                     <Hand className="w-3.5 h-3.5" />
-                    Ručka
+                    <span className="hidden xl:inline">Ručka</span>
                   </button>
-                  <div className="h-5 w-px bg-slate-200" />
+                  <div className="h-5 w-px bg-slate-200 shrink-0" />
                 </>
               )}
-              <div className="flex items-center gap-1" role="group" aria-label="Tloušťka čáry">
-                <span className="text-xs text-slate-500 mr-1">Tloušťka</span>
-                {[2, 4, 6, 8].map((w) => {
-                  const isActive =
-                    selectedShape && selectedShape.type !== 'blur' && selectedShape.type !== 'pin'
-                      ? selectedShape.strokeWidth === w
-                      : activeStrokeWidth === w;
+              {(() => {
+                const isHighlighterCtx =
+                  selectedShape?.type === 'highlighter' || activeTool === 'highlighter';
+                const selHighlighter =
+                  selectedShape?.type === 'highlighter' ? selectedShape : null;
+                const selStrokeShape =
+                  selectedShape &&
+                  selectedShape.type !== 'pin' &&
+                  selectedShape.type !== 'highlighter'
+                    ? selectedShape
+                    : null;
+
+                if (isHighlighterCtx) {
+                  const curVal = selHighlighter
+                    ? selHighlighter.strokeWidth || activeHighlighterWidth
+                    : activeHighlighterWidth;
                   return (
-                    <button
-                      key={w}
-                      type="button"
-                      onClick={() => {
-                        setActiveStrokeWidth(w);
-                        if (selectedShape && selectedShape.type !== 'blur') {
-                          updateSelectedShape({ strokeWidth: w });
+                    <CompactPresetSlider
+                      popoverId="highlighter"
+                      isOpen={openPopover === 'highlighter'}
+                      onOpenChange={(next) => setOpenPopover(next ? 'highlighter' : null)}
+                      label="Šířka"
+                      ariaLabel="Tloušťka zvýrazňovače"
+                      popoverTitle="Tloušťka zvýrazňovače"
+                      value={curVal}
+                      presets={HIGHLIGHTER_PRESETS}
+                      min={8}
+                      max={48}
+                      step={1}
+                      previewKind="highlighter"
+                      previewColor={selHighlighter ? selHighlighter.color : activeColor}
+                      onPresetSelect={(next) => {
+                        setActiveHighlighterWidth(next);
+                        if (selHighlighter) updateSelectedShape({ strokeWidth: next });
+                      }}
+                      onDragStart={() => {
+                        if (selHighlighter) snapshotBeforeMoveRef.current = shapes;
+                      }}
+                      onChange={(next) => {
+                        setActiveHighlighterWidth(next);
+                        if (selHighlighter) {
+                          onShapesChange(
+                            shapes.map((s) =>
+                              s.id === selHighlighter.id ? { ...s, strokeWidth: next } : s
+                            )
+                          );
                         }
                       }}
-                      className={`px-2 py-1 text-xs font-mono tabular-nums rounded-md border transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      {w}px
-                    </button>
+                      onDragEnd={() => {
+                        if (selHighlighter && snapshotBeforeMoveRef.current) {
+                          setHistoryPast((prev) => [
+                            ...prev.slice(-39),
+                            snapshotBeforeMoveRef.current!,
+                          ]);
+                          setHistoryFuture([]);
+                          snapshotBeforeMoveRef.current = null;
+                        }
+                      }}
+                    />
                   );
-                })}
-              </div>
+                }
+
+                const curStroke = selStrokeShape
+                  ? selStrokeShape.strokeWidth || activeStrokeWidth
+                  : activeStrokeWidth;
+                return (
+                  <CompactPresetSlider
+                    popoverId="stroke"
+                    isOpen={openPopover === 'stroke'}
+                    onOpenChange={(next) => setOpenPopover(next ? 'stroke' : null)}
+                    label="Tloušťka"
+                    ariaLabel="Tloušťka čáry"
+                    popoverTitle="Tloušťka čáry"
+                    value={curStroke}
+                    presets={STROKE_PRESETS}
+                    min={1}
+                    max={20}
+                    step={1}
+                    previewKind="stroke"
+                    previewColor={selStrokeShape ? selStrokeShape.color : activeColor}
+                    onPresetSelect={(next) => {
+                      setActiveStrokeWidth(next);
+                      if (selStrokeShape) updateSelectedShape({ strokeWidth: next });
+                    }}
+                    onDragStart={() => {
+                      if (selStrokeShape) snapshotBeforeMoveRef.current = shapes;
+                    }}
+                    onChange={(next) => {
+                      setActiveStrokeWidth(next);
+                      if (selStrokeShape) {
+                        onShapesChange(
+                          shapes.map((s) =>
+                            s.id === selStrokeShape.id ? { ...s, strokeWidth: next } : s
+                          )
+                        );
+                      }
+                    }}
+                    onDragEnd={() => {
+                      if (selStrokeShape && snapshotBeforeMoveRef.current) {
+                        setHistoryPast((prev) => [
+                          ...prev.slice(-39),
+                          snapshotBeforeMoveRef.current!,
+                        ]);
+                        setHistoryFuture([]);
+                        snapshotBeforeMoveRef.current = null;
+                      }
+                    }}
+                  />
+                );
+              })()}
             </div>
           )}
 
-          <div className="h-5 w-px bg-slate-200 hidden sm:block" />
-
-          {/* Historie zpět / vpřed / vyčistit */}
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={historyPast.length === 0}
-              title="Zpět (Ctrl+Z)"
-              className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
-            >
-              <Undo2 className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={handleRedo}
-              disabled={historyFuture.length === 0}
-              title="Vpřed (Ctrl+Y)"
-              className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
-            >
-              <Redo2 className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (shapes.length === 0) return;
-                commitShapes([], true);
-                setSelectedShapeId(null);
-                setEditingTextBoxId(null);
-                onNotify('Všechny anotace byly vymazány.');
-              }}
-              disabled={shapes.length === 0}
-              title="Smazat všechny anotace"
-              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-35 cursor-pointer"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
           </div>
+
+          {!overflowKeys.includes('history') && (
+            <div
+              ref={(el) => {
+                overflowItemRefs.current.history = el;
+              }}
+              className="flex items-center gap-2 shrink-0"
+            >
+              <div className="h-5 w-px bg-slate-200 shrink-0" />
+
+              {/* Historie zpět / vpřed / vyčistit */}
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  disabled={historyPast.length === 0}
+                  title="Zpět (Ctrl+Z)"
+                  className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35 cursor-pointer shrink-0"
+                >
+                  <Undo2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRedo}
+                  disabled={historyFuture.length === 0}
+                  title="Vpřed (Ctrl+Y)"
+                  className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35 cursor-pointer shrink-0"
+                >
+                  <Redo2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (shapes.length === 0) return;
+                    commitShapes([], true);
+                    setSelectedShapeId(null);
+                    setEditingTextBoxId(null);
+                    onNotify('Všechny anotace byly vymazány.');
+                  }}
+                  disabled={shapes.length === 0}
+                  title="Smazat všechny anotace"
+                  className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-35 cursor-pointer shrink-0"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Pravá strana: vstupní akce + zoom + export */}
-        <div className="flex items-center gap-2 flex-wrap">
+        {/* Pravá strana: nahrát + zoom + kopírovat + export popover + uložit + Více */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <input
             ref={fileInputRef}
             type="file"
@@ -2078,159 +2890,385 @@ export default function AnnotationEditor({
             }}
           />
 
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            title="Nahrát obrázek z počítače (nebo přetáhněte soubor / Ctrl+V)"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            Nahrát
-          </button>
-
-          <div className="inline-flex items-stretch rounded-lg">
+          {!overflowKeys.includes('upload') && (
             <button
+              ref={(el) => {
+                overflowItemRefs.current.upload = el;
+              }}
               type="button"
-              onClick={onSystemCapture}
-              title={
-                captureCountdown !== null
-                  ? 'Kliknutím zrušíte odpočet (nebo stiskněte Esc)'
-                  : captureDelay > 0
-                  ? `Zachytit obrazovku se zpožděním ${captureDelay} s`
-                  : 'Zachytit libovolné okno nebo obrazovku přes prohlížeč'
-              }
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
-                onCaptureDelayChange ? 'rounded-l-lg' : 'rounded-lg'
-              } ${
-                captureCountdown !== null
-                  ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700 font-semibold'
-                  : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
-              }`}
+              onClick={() => fileInputRef.current?.click()}
+              title="Nahrát obrázek z počítače (nebo přetáhněte soubor / Ctrl+V)"
+              aria-label="Nahrát obrázek"
+              className="p-1.5 text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer shrink-0"
             >
-              {captureCountdown !== null ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-white animate-pulse" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">Fotím za {captureCountdown} s</span>
-                  <X className="w-3.5 h-3.5" />
-                </>
-              ) : (
-                <>
-                  <Monitor className="w-3.5 h-3.5" />
-                  Snímat obrazovku
-                </>
-              )}
+              <FolderOpen className="w-4 h-4" />
             </button>
-
-            {onCaptureDelayChange && (
-              <label
-                title="Zpoždění snímku (pro zachycení tooltipů)"
-                className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-mono tabular-nums border border-l-0 rounded-r-lg transition-colors ${
-                  captureCountdown !== null
-                    ? 'bg-amber-50 text-amber-800 border-amber-600 opacity-70 cursor-not-allowed'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 cursor-pointer'
-                }`}
-              >
-                <Clock className="w-3 h-3 text-slate-500 shrink-0" />
-                <select
-                  aria-label="Zpoždění snímku obrazovky"
-                  disabled={captureCountdown !== null}
-                  value={captureDelay}
-                  onChange={(e) =>
-                    onCaptureDelayChange(Number(e.target.value) as CaptureDelaySeconds)
-                  }
-                  className="bg-transparent text-xs font-mono tabular-nums text-slate-700 focus:outline-none cursor-pointer disabled:cursor-not-allowed"
-                >
-                  {CAPTURE_DELAY_OPTIONS.map((sec) => (
-                    <option key={sec} value={sec}>
-                      {sec}s
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-          </div>
-
-          <div className="h-5 w-px bg-slate-200 hidden md:block" />
+          )}
 
           {/* Zoom */}
-          <div className="hidden md:flex items-center gap-0.5 bg-slate-100 rounded-lg p-0.5 border border-slate-200">
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100))}
-              title="Oddálit (Ctrl+- / Ctrl+kolečko)"
-              className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
+          {!overflowKeys.includes('zoom') && (
+            <div
+              ref={(el) => {
+                overflowItemRefs.current.zoom = el;
+              }}
+              className="flex items-center gap-0.5 bg-slate-100 rounded-lg p-0.5 border border-slate-200 shrink-0"
             >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={() =>
+                  zoomAroundViewportCenter((z) =>
+                    Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100)
+                  )
+                }
+                title="Oddálit (Ctrl+- / kolečko)"
+                className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={fitCanvasToViewport}
+                title="Přizpůsobit oknu (Ctrl+0)"
+                className="px-1.5 text-xs font-mono tabular-nums text-slate-700 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  zoomAroundViewportCenter((z) =>
+                    Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100)
+                  )
+                }
+                title="Přiblížit (Ctrl++ / kolečko)"
+                className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {!overflowKeys.includes('copy') && (
             <button
+              ref={(el) => {
+                overflowItemRefs.current.copy = el;
+              }}
               type="button"
-              onClick={fitCanvasToViewport}
-              title="Přizpůsobit oknu (Ctrl+0)"
-              className="px-1.5 text-xs font-mono tabular-nums text-slate-700 hover:text-slate-900 cursor-pointer"
+              onClick={handleCopyImage}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              {Math.round(zoom * 100)}%
+              <ClipboardCopy className="w-3.5 h-3.5 shrink-0" />
+              Kopírovat
             </button>
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100))}
-              title="Přiblížit (Ctrl++ / Ctrl+kolečko)"
-              className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
+          )}
+
+          {/* Popover Export (PNG / JPG / TXT) */}
+          {!overflowKeys.includes('export') && (
+            <div
+              ref={(el) => {
+                overflowItemRefs.current.export = el;
+              }}
+              data-toolbar-popover="export"
+              className="relative shrink-0"
             >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => setOpenPopover((cur) => (cur === 'export' ? null : 'export'))}
+                aria-haspopup="menu"
+                aria-expanded={openPopover === 'export'}
+                title="Exportovat snímek (PNG, JPG, TXT popisky bodů)"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  openPopover === 'export'
+                    ? 'bg-slate-100 text-slate-900 border-slate-300'
+                    : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                <span>Export</span>
+                <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+              </button>
 
-          <button
-            type="button"
-            onClick={handleCopyImage}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <ClipboardCopy className="w-3.5 h-3.5" />
-            Kopírovat
-          </button>
+              {openPopover === 'export' && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full mt-1.5 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      handleExportDownload('image/png');
+                      setOpenPopover(null);
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 hover:text-slate-900 flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    Stáhnout PNG
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      handleExportDownload('image/jpeg');
+                      setOpenPopover(null);
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 hover:text-slate-900 flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    Stáhnout JPG
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!hasPins}
+                    onClick={() => {
+                      handleExportPinNotesOnly();
+                      setOpenPopover(null);
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 disabled:pointer-events-none flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    Popisky bodů (.txt)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
-          <button
-            type="button"
-            onClick={() => handleExportDownload('image/png')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            PNG
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleExportDownload('image/jpeg')}
-            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-          >
-            JPG
-          </button>
-
-          <button
-            type="button"
-            onClick={handleExportPinNotesOnly}
-            disabled={!hasPins}
-            title="Stáhnout jen seznam číslovaných bodů a jejich popisků (.txt)"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            TXT
-          </button>
-
-          {!isEmbedMode && (
+          {!isEmbedMode && !overflowKeys.includes('save') && (
             <button
+              ref={(el) => {
+                overflowItemRefs.current.save = el;
+              }}
               type="button"
               onClick={handleSaveToHistory}
               title="Uložit výstřižek do lokální historie"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Save className="w-3.5 h-3.5" />
+              <Save className="w-3.5 h-3.5 shrink-0" />
               Uložit
             </button>
           )}
 
+          {/* Menu „Více“ pro prvky, které se při menším okně nevejdou na lištu */}
+          {overflowKeys.length > 0 && (
+            <div data-toolbar-popover="more" className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setOpenPopover((cur) => (cur === 'more' ? null : 'more'))}
+                aria-haspopup="menu"
+                aria-expanded={openPopover === 'more'}
+                title="Další akce, které se nevešly na lištu"
+                className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  openPopover === 'more'
+                    ? 'bg-slate-100 text-slate-900 border-slate-300'
+                    : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <MoreHorizontal className="w-4 h-4 shrink-0" />
+                <span>Více</span>
+                <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+              </button>
+
+              {openPopover === 'more' && (
+                <div
+                  role="menu"
+                  aria-label="Další akce"
+                  className="absolute right-0 top-full mt-1.5 w-56 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-50 text-xs text-slate-700"
+                >
+                  {overflowKeys.includes('copy') && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        handleCopyImage();
+                        setOpenPopover(null);
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2 font-medium text-blue-700 hover:bg-blue-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <ClipboardCopy className="w-3.5 h-3.5 shrink-0" />
+                      Kopírovat do schránky
+                    </button>
+                  )}
+
+                  {overflowKeys.includes('upload') && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        fileInputRef.current?.click();
+                        setOpenPopover(null);
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      Nahrát obrázek
+                    </button>
+                  )}
+
+                  {overflowKeys.includes('save') && !isEmbedMode && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        handleSaveToHistory();
+                        setOpenPopover(null);
+                      }}
+                      className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                    >
+                      <Save className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      Uložit do historie
+                    </button>
+                  )}
+
+                  {overflowKeys.includes('export') && (
+                    <>
+                      {(overflowKeys.includes('copy') ||
+                        overflowKeys.includes('upload') ||
+                        (overflowKeys.includes('save') && !isEmbedMode)) && (
+                        <div className="my-1 border-t border-slate-100" />
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          handleExportDownload('image/png');
+                          setOpenPopover(null);
+                        }}
+                        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        Stáhnout PNG
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          handleExportDownload('image/jpeg');
+                          setOpenPopover(null);
+                        }}
+                        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        Stáhnout JPG
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!hasPins}
+                        onClick={() => {
+                          handleExportPinNotesOnly();
+                          setOpenPopover(null);
+                        }}
+                        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        Popisky bodů (.txt)
+                      </button>
+                    </>
+                  )}
+
+                  {overflowKeys.includes('zoom') && (
+                    <>
+                      <div className="my-1 border-t border-slate-100" />
+                      <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Zoom</span>
+                        <div className="inline-flex items-center gap-0.5 bg-slate-100 rounded-lg p-0.5 border border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              zoomAroundViewportCenter((z) =>
+                                Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100)
+                              )
+                            }
+                            title="Oddálit"
+                            className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
+                          >
+                            <ZoomOut className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              fitCanvasToViewport();
+                              setOpenPopover(null);
+                            }}
+                            title="Přizpůsobit oknu"
+                            className="px-1.5 text-xs font-mono tabular-nums text-slate-700 hover:text-slate-900 cursor-pointer"
+                          >
+                            {Math.round(zoom * 100)}%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              zoomAroundViewportCenter((z) =>
+                                Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100)
+                              )
+                            }
+                            title="Přiblížit"
+                            className="p-1 text-slate-600 hover:text-slate-900 rounded cursor-pointer"
+                          >
+                            <ZoomIn className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {overflowKeys.includes('history') && (
+                    <>
+                      <div className="my-1 border-t border-slate-100" />
+                      <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Historie</span>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={handleUndo}
+                            disabled={historyPast.length === 0}
+                            title="Zpět (Ctrl+Z)"
+                            className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                          >
+                            <Undo2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleRedo}
+                            disabled={historyFuture.length === 0}
+                            title="Vpřed (Ctrl+Y)"
+                            className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-35 cursor-pointer"
+                          >
+                            <Redo2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (shapes.length === 0) return;
+                              commitShapes([], true);
+                              setSelectedShapeId(null);
+                              setEditingTextBoxId(null);
+                              setOpenPopover(null);
+                              onNotify('Všechny anotace byly vymazány.');
+                            }}
+                            disabled={shapes.length === 0}
+                            title="Smazat všechny anotace"
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 disabled:opacity-35 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {isEmbedMode && (
+            <div ref={embedActionsRef} className="flex items-center gap-1.5 shrink-0">
+
           {isEmbedMode && hostSaveEnabled && onHostSave && (
-            <div ref={hostSaveWrapRef} className="relative">
+            <div ref={hostSaveWrapRef} className="relative shrink-0">
               <button
                 type="button"
                 disabled={hostSavePending}
@@ -2335,11 +3373,13 @@ export default function AnnotationEditor({
                 handleSaveToHistory();
                 onCloseEmbed();
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <X className="w-3.5 h-3.5" />
               Zavřít vrstvu
             </button>
+          )}
+            </div>
           )}
         </div>
       </div>
@@ -2349,42 +3389,116 @@ export default function AnnotationEditor({
         {/* Levý panel nástrojů */}
         <aside
           aria-label="Nástroje anotace"
-          className="w-14 bg-white border-r border-slate-200 flex flex-col items-center py-3 gap-1 shrink-0 overflow-y-auto"
+          className="w-14 bg-white border-r border-slate-200 flex flex-col items-center shrink-0"
         >
-          {TOOL_LIST.map((tool) => {
-            const isActive = activeTool === tool.id;
-            return (
+          <div className="flex-1 min-h-0 w-full overflow-y-auto flex flex-col items-center py-3 gap-1">
+            {TOOL_LIST.map((tool) => {
+              const isActive = activeTool === tool.id;
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTool(tool.id);
+                    if (tool.id === 'crop' && imageWidth > 0 && imageHeight > 0) {
+                      setCropAspectRatio(null);
+                      setCropRect({ x: 0, y: 0, width: imageWidth, height: imageHeight });
+                    } else if (tool.id !== 'crop') {
+                      setCropRect(null);
+                    }
+                    if (tool.id !== 'select') {
+                      setEditingTextBoxId(null);
+                      setIsPanHandActive(false);
+                    }
+                  }}
+                  title={`${tool.label} (${tool.shortcut})`}
+                  aria-label={tool.label}
+                  aria-pressed={isActive}
+                  className={`relative w-10 h-10 rounded-lg flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                    isActive
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  {tool.icon}
+                  <span
+                    className={`absolute bottom-0.5 right-1 text-[9px] font-mono leading-none ${
+                      isActive ? 'text-blue-100' : 'text-slate-400'
+                    }`}
+                  >
+                    {tool.shortcut}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Nastavení a přepínání zobrazení dole v levé nástrojové liště (mimo scrollovací oblast) */}
+          {!isEmbedMode && onTabChange && (
+            <div
+              data-toolbar-popover="settings"
+              className="relative w-full pt-2 pb-3 border-t border-slate-100 flex justify-center shrink-0"
+            >
               <button
-                key={tool.id}
                 type="button"
-                onClick={() => {
-                  setActiveTool(tool.id);
-                  if (tool.id !== 'crop') setCropRect(null);
-                  if (tool.id !== 'select') {
-                    setEditingTextBoxId(null);
-                    setIsPanHandActive(false);
-                  }
-                }}
-                title={`${tool.label} (${tool.shortcut})`}
-                aria-label={tool.label}
-                aria-pressed={isActive}
-                className={`relative w-10 h-10 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
-                  isActive
-                    ? 'bg-blue-600 text-white'
+                onClick={() =>
+                  setOpenPopover((cur) => (cur === 'settings' ? null : 'settings'))
+                }
+                aria-haspopup="menu"
+                aria-expanded={openPopover === 'settings'}
+                aria-label="Nastavení a přepnutí zobrazení"
+                title="Nastavení a přepnutí zobrazení"
+                className={`w-10 h-10 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                  openPopover === 'settings'
+                    ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                {tool.icon}
-                <span
-                  className={`absolute bottom-0.5 right-1 text-[9px] font-mono leading-none ${
-                    isActive ? 'text-blue-100' : 'text-slate-400'
-                  }`}
-                >
-                  {tool.shortcut}
-                </span>
+                <Settings className="w-4 h-4" />
               </button>
-            );
-          })}
+
+              {openPopover === 'settings' && (
+                <div
+                  role="menu"
+                  aria-label="Přepnutí zobrazení"
+                  className="absolute left-full bottom-2 ml-2 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
+                >
+                  <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
+                    Zobrazení
+                  </div>
+                  {(
+                    [
+                      ['editor', 'Editor'],
+                      ['sandbox', 'Ukázková aplikace'],
+                      ['embed', 'Napojení'],
+                    ] as const
+                  ).map(([tabId, label]) => {
+                    const active = activeTab === tabId;
+                    return (
+                      <button
+                        key={tabId}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        onClick={() => {
+                          onTabChange(tabId);
+                          setOpenPopover(null);
+                        }}
+                        className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between transition-colors cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'bg-blue-50 text-blue-700 font-semibold'
+                            : 'text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+                        }`}
+                      >
+                        <span>{label}</span>
+                        {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </aside>
 
         {/* Centrální plocha plátna */}
@@ -2392,7 +3506,7 @@ export default function AnnotationEditor({
           ref={viewportRef}
           onPointerDown={(e) => {
             if (activeTool !== 'select' || e.button !== 0) return;
-            if (e.target !== viewportRef.current) return;
+            if (e.target !== viewportRef.current && e.target !== stageRef.current) return;
             const vp = viewportRef.current;
             if (!vp) return;
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -2427,7 +3541,7 @@ export default function AnnotationEditor({
                 ? 'grab'
                 : undefined,
           }}
-          className="relative flex-1 overflow-auto canvas-backdrop-grid flex p-6"
+          className="relative flex-1 overflow-auto canvas-backdrop-grid"
         >
           {isDraggingFile && (
             <div className="absolute inset-4 z-40 rounded-xl border-2 border-dashed border-blue-500 bg-blue-50/90 flex items-center justify-center pointer-events-none">
@@ -2438,8 +3552,13 @@ export default function AnnotationEditor({
           )}
 
           <div
-            className="relative m-auto bg-white shadow-sm border border-slate-300 select-none shrink-0"
-            style={{ width: scaledW, height: scaledH }}
+            ref={stageRef}
+            className="relative min-w-full min-h-full"
+          >
+          <div
+            ref={canvasWrapRef}
+            className="absolute bg-white shadow-sm border border-slate-300 select-none box-content"
+            style={{ width: scaledW, height: scaledH, left: 24, top: 24 }}
           >
             <canvas
               ref={canvasRef}
@@ -2461,7 +3580,7 @@ export default function AnnotationEditor({
               onContextMenu={(e) => {
                 const { x, y } = getImageCoords(e);
                 const hit = findShapeAtPoint(shapes, x, y);
-                if (hit && hit.type === 'textbox') {
+                if (hit) {
                   e.preventDefault();
                   setSelectedShapeId(hit.id);
                   setContextMenuState({
@@ -2533,27 +3652,150 @@ export default function AnnotationEditor({
                 );
               })()}
 
-            {/* Interaktivní překryv ořezu */}
-            {activeTool === 'crop' && cropRect && cropRect.width >= 4 && cropRect.height >= 4 && (
-              <div
-                className="pointer-events-none absolute inset-0 z-20"
-                style={{ backgroundColor: 'rgba(15, 23, 42, 0.45)' }}
-              >
-                <div
-                  className="absolute border-2 border-white shadow-[0_0_0_9999px_rgba(15,23,42,0.45)]"
-                  style={{
-                    left: cropRect.x * zoom,
-                    top: cropRect.y * zoom,
-                    width: cropRect.width * zoom,
-                    height: cropRect.height * zoom,
-                  }}
-                >
-                  <span className="absolute -top-7 left-0 px-2 py-0.5 bg-slate-900 text-white text-[11px] font-mono tabular-nums rounded">
-                    {Math.round(cropRect.width)} × {Math.round(cropRect.height)} px
-                  </span>
+            {/* Interaktivní překryv ořezu s 8 úchyty (rohy + středy stran) */}
+            {activeTool === 'crop' && cropRect && cropRect.width >= 4 && cropRect.height >= 4 && (() => {
+              const cx = cropRect.x * zoom;
+              const cy = cropRect.y * zoom;
+              const cw = cropRect.width * zoom;
+              const ch = cropRect.height * zoom;
+              const isSmallerThanImage =
+                cropRect.width < imageWidth - 1 || cropRect.height < imageHeight - 1;
+              const labelInsideTop = cy < 42;
+
+              return (
+                <div className="pointer-events-none absolute inset-0 z-20">
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                    <div
+                      className="absolute shadow-[0_0_0_9999px_rgba(15,23,42,0.45)]"
+                      style={{ left: cx, top: cy, width: cw, height: ch }}
+                    />
+                  </div>
+                  <div
+                    className="absolute border-2 border-white"
+                    style={{ left: cx, top: cy, width: cw, height: ch }}
+                  >
+                    {/* Posun existujícího výřezu tažením uvnitř */}
+                    {isSmallerThanImage && (
+                      <div
+                        onPointerDown={(e) => startCropHandleDrag(e, 'move')}
+                        title="Tažením posunete oblast výřezu"
+                        className="pointer-events-auto absolute inset-2 cursor-move"
+                      />
+                    )}
+
+                    {/* Plovoucí lišta s rozměry + Použít ořez (Enter) + Zrušit (Esc) */}
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className={`pointer-events-auto absolute left-1 z-30 flex items-center gap-1.5 bg-slate-900/95 text-white p-1 pl-2 rounded-lg shadow-lg border border-slate-700 whitespace-nowrap ${
+                        labelInsideTop ? 'top-2' : '-top-10'
+                      }`}
+                    >
+                      <span className="text-[11px] font-mono tabular-nums text-slate-100 pr-0.5">
+                        {Math.round(cropRect.width)} × {Math.round(cropRect.height)} px
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleApplyCrop}
+                        disabled={cropRect.width < 20 || cropRect.height < 20}
+                        title="Použít ořez (Enter)"
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-40 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Použít ořez
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCropRect(null);
+                          setCropAspectRatio(null);
+                          setActiveTool('select');
+                        }}
+                        title="Zrušit ořez (Esc)"
+                        className="px-2 py-1 text-xs font-medium text-slate-200 hover:text-white hover:bg-slate-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        Zrušit
+                      </button>
+                    </div>
+
+                    {/* Jemná mřížka třetin při výřezu */}
+                    <div className="pointer-events-none absolute inset-0 opacity-35">
+                      <div className="absolute left-1/3 top-0 bottom-0 w-px bg-white" />
+                      <div className="absolute left-2/3 top-0 bottom-0 w-px bg-white" />
+                      <div className="absolute top-1/3 left-0 right-0 h-px bg-white" />
+                      <div className="absolute top-2/3 left-0 right-0 h-px bg-white" />
+                    </div>
+
+                    {/* 4 rohové úchyty (nw, ne, sw, se) */}
+                    <button
+                      type="button"
+                      aria-label="Upravit levý horní roh výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 'nw')}
+                      className="pointer-events-auto absolute -top-2.5 -left-2.5 w-6 h-6 cursor-nwse-resize flex items-start justify-start p-0.5 focus:outline-none"
+                    >
+                      <span className="w-4 h-4 border-t-[4px] border-l-[4px] border-white drop-shadow-[0_1px_2px_rgba(15,23,42,0.85)] rounded-tl-[2px]" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Upravit pravý horní roh výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 'ne')}
+                      className="pointer-events-auto absolute -top-2.5 -right-2.5 w-6 h-6 cursor-nesw-resize flex items-start justify-end p-0.5 focus:outline-none"
+                    >
+                      <span className="w-4 h-4 border-t-[4px] border-r-[4px] border-white drop-shadow-[0_1px_2px_rgba(15,23,42,0.85)] rounded-tr-[2px]" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Upravit levý dolní roh výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 'sw')}
+                      className="pointer-events-auto absolute -bottom-2.5 -left-2.5 w-6 h-6 cursor-nesw-resize flex items-end justify-start p-0.5 focus:outline-none"
+                    >
+                      <span className="w-4 h-4 border-b-[4px] border-l-[4px] border-white drop-shadow-[0_1px_2px_rgba(15,23,42,0.85)] rounded-bl-[2px]" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Upravit pravý dolní roh výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 'se')}
+                      className="pointer-events-auto absolute -bottom-2.5 -right-2.5 w-6 h-6 cursor-nwse-resize flex items-end justify-end p-0.5 focus:outline-none"
+                    >
+                      <span className="w-4 h-4 border-b-[4px] border-r-[4px] border-white drop-shadow-[0_1px_2px_rgba(15,23,42,0.85)] rounded-br-[2px]" />
+                    </button>
+
+                    {/* 4 středové úchyty na polovině každé strany (n, s, w, e) */}
+                    <button
+                      type="button"
+                      aria-label="Posunout horní hranu výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 'n')}
+                      className="pointer-events-auto absolute -top-2.5 left-1/2 -translate-x-1/2 w-10 h-5 cursor-ns-resize flex items-center justify-center focus:outline-none"
+                    >
+                      <span className="w-7 h-1.5 bg-white border border-slate-900/60 rounded-full shadow-sm" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Posunout dolní hranu výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 's')}
+                      className="pointer-events-auto absolute -bottom-2.5 left-1/2 -translate-x-1/2 w-10 h-5 cursor-ns-resize flex items-center justify-center focus:outline-none"
+                    >
+                      <span className="w-7 h-1.5 bg-white border border-slate-900/60 rounded-full shadow-sm" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Posunout levou hranu výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 'w')}
+                      className="pointer-events-auto absolute top-1/2 -left-2.5 -translate-y-1/2 w-5 h-10 cursor-ew-resize flex items-center justify-center focus:outline-none"
+                    >
+                      <span className="w-1.5 h-7 bg-white border border-slate-900/60 rounded-full shadow-sm" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Posunout pravou hranu výřezu"
+                      onPointerDown={(e) => startCropHandleDrag(e, 'e')}
+                      className="pointer-events-auto absolute top-1/2 -right-2.5 -translate-y-1/2 w-5 h-10 cursor-ew-resize flex items-center justify-center focus:outline-none"
+                    >
+                      <span className="w-1.5 h-7 bg-white border border-slate-900/60 rounded-full shadow-sm" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Úchyty a plovoucí mini-lišta pro vybranou ŠIPKU */}
             {selectedShape && selectedShape.type === 'arrow' && (() => {
@@ -2584,7 +3826,7 @@ export default function AnnotationEditor({
                   />
                   <div
                     onPointerDown={(e) => e.stopPropagation()}
-                    style={{ left: Math.max(76, Math.min(scaledW - 76, midX)), top: topY }}
+                    style={{ left: Math.max(132, Math.min(scaledW - 132, midX)), top: topY }}
                     className={`${
                       interactionMode === 'none' ? 'pointer-events-auto' : 'pointer-events-none'
                     } absolute z-30 -translate-x-1/2 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-md border border-slate-700 flex items-center gap-1 whitespace-nowrap`}
@@ -2593,7 +3835,7 @@ export default function AnnotationEditor({
                       type="button"
                       onClick={() =>
                         updateSelectedShape({
-                          strokeWidth: Math.max(2, (selectedShape.strokeWidth || 4) - 1),
+                          strokeWidth: Math.max(1, (selectedShape.strokeWidth || 4) - 1),
                         })
                       }
                       className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white cursor-pointer"
@@ -2608,13 +3850,54 @@ export default function AnnotationEditor({
                       type="button"
                       onClick={() =>
                         updateSelectedShape({
-                          strokeWidth: Math.min(12, (selectedShape.strokeWidth || 4) + 1),
+                          strokeWidth: Math.min(20, (selectedShape.strokeWidth || 4) + 1),
                         })
                       }
                       className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white cursor-pointer"
                       title="Zesílit šipku"
                     >
                       <Plus className="w-3 h-3" />
+                    </button>
+                    <div className="h-3.5 w-px bg-slate-700 mx-0.5" />
+                    <button
+                      type="button"
+                      disabled={!canMoveSelectedForward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'front')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Přenést úplně dopředu"
+                      aria-label="Přenést úplně dopředu"
+                    >
+                      <ArrowUpToLine className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMoveSelectedForward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'forward')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Přenést dopředu"
+                      aria-label="Přenést dopředu"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMoveSelectedBackward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'backward')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Odeslat dozadu"
+                      aria-label="Odeslat dozadu"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMoveSelectedBackward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'back')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Odeslat úplně dozadu"
+                      aria-label="Odeslat úplně dozadu"
+                    >
+                      <ArrowDownToLine className="w-3 h-3" />
                     </button>
                     <div className="h-3.5 w-px bg-slate-700 mx-0.5" />
                     <button
@@ -2718,8 +4001,8 @@ export default function AnnotationEditor({
                     onPointerDown={(e) => e.stopPropagation()}
                     style={{
                       left: Math.max(
-                        selectedShape.type === 'rect' ? 190 : 88,
-                        Math.min(scaledW - (selectedShape.type === 'rect' ? 190 : 88), bx + bw / 2)
+                        selectedShape.type === 'rect' ? 236 : 156,
+                        Math.min(scaledW - (selectedShape.type === 'rect' ? 236 : 156), bx + bw / 2)
                       ),
                       top: Math.max(8, by - 44),
                     }}
@@ -2906,7 +4189,7 @@ export default function AnnotationEditor({
                             title="Ztenčit obrys"
                             onClick={() =>
                               updateSelectedShape({
-                                strokeWidth: Math.max(2, (selectedShape.strokeWidth || 3) - 1),
+                                strokeWidth: Math.max(1, (selectedShape.strokeWidth || 3) - 1),
                               })
                             }
                             className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white cursor-pointer"
@@ -2921,7 +4204,7 @@ export default function AnnotationEditor({
                             title="Zesílit obrys"
                             onClick={() =>
                               updateSelectedShape({
-                                strokeWidth: Math.min(12, (selectedShape.strokeWidth || 3) + 1),
+                                strokeWidth: Math.min(20, (selectedShape.strokeWidth || 3) + 1),
                               })
                             }
                             className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white cursor-pointer"
@@ -3009,6 +4292,48 @@ export default function AnnotationEditor({
 
                     <button
                       type="button"
+                      disabled={!canMoveSelectedForward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'front')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Přenést úplně dopředu"
+                      aria-label="Přenést úplně dopředu"
+                    >
+                      <ArrowUpToLine className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMoveSelectedForward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'forward')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Přenést dopředu"
+                      aria-label="Přenést dopředu"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMoveSelectedBackward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'backward')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Odeslat dozadu"
+                      aria-label="Odeslat dozadu"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMoveSelectedBackward}
+                      onClick={() => moveShapeLayer(selectedShape.id, 'back')}
+                      className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                      title="Odeslat úplně dozadu"
+                      aria-label="Odeslat úplně dozadu"
+                    >
+                      <ArrowDownToLine className="w-3 h-3" />
+                    </button>
+                    <div className="h-3.5 w-px bg-slate-700 mx-0.5" />
+
+                    <button
+                      type="button"
                       onClick={handleDeleteSelected}
                       className="p-1 hover:bg-rose-600/30 rounded text-rose-400 hover:text-rose-200 cursor-pointer"
                       title="Smazat (Delete)"
@@ -3019,6 +4344,7 @@ export default function AnnotationEditor({
                 </>
               );
             })()}
+          </div>
           </div>
         </div>
 
@@ -3100,6 +4426,55 @@ export default function AnnotationEditor({
                       </div>
                     </div>
                   )}
+
+                  {/* Pořadí vrstvy */}
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-xs font-medium text-slate-600 whitespace-nowrap">
+                      Pořadí vrstvy
+                    </span>
+                    <div className="inline-flex items-center gap-0.5 bg-white border border-slate-200 rounded-lg p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={!canMoveSelectedForward}
+                        onClick={() => moveShapeLayer(selectedShape.id, 'front')}
+                        title="Přenést úplně dopředu"
+                        aria-label="Přenést úplně dopředu"
+                        className="p-1 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+                      >
+                        <ArrowUpToLine className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canMoveSelectedForward}
+                        onClick={() => moveShapeLayer(selectedShape.id, 'forward')}
+                        title="Přenést dopředu"
+                        aria-label="Přenést dopředu"
+                        className="p-1 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canMoveSelectedBackward}
+                        onClick={() => moveShapeLayer(selectedShape.id, 'backward')}
+                        title="Odeslat dozadu"
+                        aria-label="Odeslat dozadu"
+                        className="p-1 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canMoveSelectedBackward}
+                        onClick={() => moveShapeLayer(selectedShape.id, 'back')}
+                        title="Odeslat úplně dozadu"
+                        aria-label="Odeslat úplně dozadu"
+                        className="p-1 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+                      >
+                        <ArrowDownToLine className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
 
                   {selectedShape.type === 'pin' && (
                     <div>
@@ -3279,7 +4654,14 @@ export default function AnnotationEditor({
               )}
 
               {/* Seznam prvků */}
-              <div className="flex-1 p-2 space-y-1">
+              <div
+                className="flex-1 p-2 space-y-1"
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setLayerDropTarget(null);
+                  }
+                }}
+              >
                 {shapes.length === 0 ? (
                   <div className="px-3 py-8 text-center">
                     <p className="text-xs font-medium text-slate-700">Zatím žádné anotace</p>
@@ -3288,22 +4670,87 @@ export default function AnnotationEditor({
                     </p>
                   </div>
                 ) : (
-                  [...shapes].reverse().map((sh) => {
+                  [...shapes].reverse().map((sh, visualIdx) => {
                     const isSel = sh.id === selectedShapeId;
+                    const canMoveUp = visualIdx > 0;
+                    const canMoveDown = visualIdx < shapes.length - 1;
+                    const isDragged = draggedLayerId === sh.id;
+                    const dropPos =
+                      layerDropTarget?.id === sh.id && draggedLayerId !== sh.id
+                        ? layerDropTarget.position
+                        : null;
+
                     return (
                       <div
                         key={sh.id}
+                        draggable={shapes.length > 1}
+                        onDragStart={(e) => {
+                          setDraggedLayerId(sh.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', sh.id);
+                        }}
+                        onDragOver={(e) => {
+                          if (!draggedLayerId || draggedLayerId === sh.id) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const position: 'above' | 'below' =
+                            e.clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+                          if (
+                            layerDropTarget?.id !== sh.id ||
+                            layerDropTarget?.position !== position
+                          ) {
+                            setLayerDropTarget({ id: sh.id, position });
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const sourceId = draggedLayerId || e.dataTransfer.getData('text/plain');
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const position: 'above' | 'below' =
+                            e.clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+                          if (sourceId && sourceId !== sh.id) {
+                            reorderShapeLayer(sourceId, sh.id, position);
+                          }
+                          setDraggedLayerId(null);
+                          setLayerDropTarget(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedLayerId(null);
+                          setLayerDropTarget(null);
+                        }}
                         onClick={() => {
                           setSelectedShapeId(sh.id);
                           setActiveTool('select');
                         }}
-                        className={`group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
+                        className={`group relative flex items-center justify-between gap-1.5 px-2 py-2 rounded-lg text-xs cursor-pointer transition duration-150 ${
                           isSel
                             ? 'bg-blue-50 text-blue-900 font-medium'
                             : 'text-slate-700 hover:bg-slate-50'
-                        }`}
+                        } ${isDragged ? 'opacity-45' : ''}`}
                       >
-                        <div className="flex items-center gap-2 min-w-0">
+                        {dropPos === 'above' && (
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute -top-0.5 left-1 right-1 h-0.5 rounded-full bg-blue-600 z-10"
+                          />
+                        )}
+                        {dropPos === 'below' && (
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute -bottom-0.5 left-1 right-1 h-0.5 rounded-full bg-blue-600 z-10"
+                          />
+                        )}
+
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <GripVertical
+                            className={`w-3.5 h-3.5 shrink-0 text-slate-300 ${
+                              shapes.length > 1
+                                ? 'group-hover:text-slate-500 cursor-grab active:cursor-grabbing'
+                                : 'opacity-40'
+                            }`}
+                            aria-hidden="true"
+                          />
                           <span
                             className="w-2.5 h-2.5 rounded-xs shrink-0 border border-black/15"
                             style={{
@@ -3320,21 +4767,55 @@ export default function AnnotationEditor({
                             {sh.type === 'pin' && sh.noteText ? ` · ${sh.noteText}` : ''}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            commitShapes(
-                              shapes.filter((item) => item.id !== sh.id),
-                              true
-                            );
-                            if (selectedShapeId === sh.id) setSelectedShapeId(null);
-                          }}
-                          className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                          title="Smazat prvek"
+
+                        <div
+                          className={`flex items-center gap-0.5 shrink-0 transition-opacity duration-150 ${
+                            isSel ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                          }`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          <button
+                            type="button"
+                            disabled={!canMoveUp}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              moveShapeLayer(sh.id, 'forward');
+                            }}
+                            className="p-1 rounded text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                            title="Posunout dopředu"
+                            aria-label="Posunout dopředu"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canMoveDown}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              moveShapeLayer(sh.id, 'backward');
+                            }}
+                            className="p-1 rounded text-slate-400 hover:text-slate-900 hover:bg-slate-200/70 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                            title="Posunout dozadu"
+                            aria-label="Posunout dozadu"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              commitShapes(
+                                shapes.filter((item) => item.id !== sh.id),
+                                true
+                              );
+                              if (selectedShapeId === sh.id) setSelectedShapeId(null);
+                            }}
+                            className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                            title="Smazat prvek"
+                            aria-label="Smazat prvek"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     );
                   })
@@ -3411,45 +4892,67 @@ export default function AnnotationEditor({
         </aside>
       </div>
 
-      {/* Kontextové menu pravého tlačítka pro textové pole */}
+      {/* Kontextové menu pravého tlačítka pro všechny prvky */}
       {contextMenuState && (() => {
-        const targetTb = shapes.find(
-          (s) => s.id === contextMenuState.shapeId && s.type === 'textbox'
-        );
-        if (!targetTb) return null;
-        const hasImg = Boolean(getTextBoxImageBlock(targetTb));
+        const targetIdx = shapes.findIndex((s) => s.id === contextMenuState.shapeId);
+        if (targetIdx === -1) return null;
+        const targetShape = shapes[targetIdx];
+        const isTextbox = targetShape.type === 'textbox';
+        const hasImg = isTextbox ? Boolean(getTextBoxImageBlock(targetShape)) : false;
+        const canMoveForward = targetIdx < shapes.length - 1;
+        const canMoveBackward = targetIdx > 0;
+        const shapeLabel = `${getShapeTypeLabel(targetShape.type, targetShape.shapeKind)}${
+          targetShape.type === 'pin' ? ` #${targetShape.pinNumber}` : ''
+        }`;
+
         return (
           <TextBoxContextMenu
             x={contextMenuState.x}
             y={contextMenuState.y}
+            mode={isTextbox ? 'textbox' : 'generic'}
+            shapeLabel={shapeLabel}
             hasImage={hasImg}
-            onPasteFromClipboard={() =>
-              handlePasteFromClipboardApi(
-                targetTb.id,
-                contextMenuState.targetTextBlockId,
-                contextMenuState.cursorOffset
-              )
+            canMoveForward={canMoveForward}
+            canMoveBackward={canMoveBackward}
+            onMoveLayer={(dir) => moveShapeLayer(targetShape.id, dir)}
+            onPasteFromClipboard={
+              isTextbox
+                ? () =>
+                    handlePasteFromClipboardApi(
+                      targetShape.id,
+                      contextMenuState.targetTextBlockId,
+                      contextMenuState.cursorOffset
+                    )
+                : undefined
             }
-            onUploadFromFile={() => {
-              uploadTargetTextBoxRef.current = {
-                shapeId: targetTb.id,
-                targetTextBlockId: contextMenuState.targetTextBlockId,
-                cursorOffset: contextMenuState.cursorOffset,
-              };
-              textBoxFileInputRef.current?.click();
-            }}
-            onRemoveImage={() => handleRemoveImageFromTextBox(targetTb.id)}
-            onEditContent={() => {
-              setSelectedShapeId(targetTb.id);
-              setEditingTextBoxId(targetTb.id);
-            }}
+            onUploadFromFile={
+              isTextbox
+                ? () => {
+                    uploadTargetTextBoxRef.current = {
+                      shapeId: targetShape.id,
+                      targetTextBlockId: contextMenuState.targetTextBlockId,
+                      cursorOffset: contextMenuState.cursorOffset,
+                    };
+                    textBoxFileInputRef.current?.click();
+                  }
+                : undefined
+            }
+            onRemoveImage={isTextbox ? () => handleRemoveImageFromTextBox(targetShape.id) : undefined}
+            onEditContent={
+              isTextbox
+                ? () => {
+                    setSelectedShapeId(targetShape.id);
+                    setEditingTextBoxId(targetShape.id);
+                  }
+                : undefined
+            }
             onDeleteShape={() => {
               commitShapes(
-                shapes.filter((s) => s.id !== targetTb.id),
+                shapes.filter((s) => s.id !== targetShape.id),
                 true
               );
-              if (selectedShapeId === targetTb.id) setSelectedShapeId(null);
-              if (editingTextBoxId === targetTb.id) setEditingTextBoxId(null);
+              if (selectedShapeId === targetShape.id) setSelectedShapeId(null);
+              if (editingTextBoxId === targetShape.id) setEditingTextBoxId(null);
             }}
             onClose={() => setContextMenuState(null)}
           />

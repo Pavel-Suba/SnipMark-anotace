@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
+  ArrowUpToLine,
   Check,
   ClipboardPaste,
   Crop,
@@ -265,14 +269,34 @@ function AutoResizeTextarea({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
+    let lastWidth = el.clientWidth;
     const syncHeight = () => {
+      const prevHeight = el.style.height;
       el.style.height = 'auto';
-      el.style.height = `${Math.max(Math.round(fontSize * 1.45), el.scrollHeight)}px`;
+      const nextHeight = `${Math.max(Math.round(fontSize * 1.45), el.scrollHeight)}px`;
+      if (prevHeight !== nextHeight) {
+        el.style.height = nextHeight;
+      } else {
+        el.style.height = prevHeight;
+      }
     };
     syncHeight();
-    const ro = new ResizeObserver(syncHeight);
+    let rafId = 0;
+    const ro = new ResizeObserver(() => {
+      const nextWidth = el.clientWidth;
+      if (nextWidth === lastWidth) return;
+      lastWidth = nextWidth;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncHeight();
+      });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [value, fontSize]);
 
   return (
@@ -877,14 +901,21 @@ export function TextBoxInlineEditor({
   );
 }
 
+export type LayerMoveDirection = 'front' | 'forward' | 'backward' | 'back';
+
 interface TextBoxContextMenuProps {
   x: number;
   y: number;
-  hasImage: boolean;
-  onPasteFromClipboard: () => void;
-  onUploadFromFile: () => void;
-  onRemoveImage: () => void;
-  onEditContent: () => void;
+  mode?: 'textbox' | 'generic';
+  shapeLabel?: string;
+  hasImage?: boolean;
+  canMoveForward?: boolean;
+  canMoveBackward?: boolean;
+  onMoveLayer?: (direction: LayerMoveDirection) => void;
+  onPasteFromClipboard?: () => void;
+  onUploadFromFile?: () => void;
+  onRemoveImage?: () => void;
+  onEditContent?: () => void;
   onDeleteShape: () => void;
   onClose: () => void;
 }
@@ -892,7 +923,12 @@ interface TextBoxContextMenuProps {
 export function TextBoxContextMenu({
   x,
   y,
-  hasImage,
+  mode = 'textbox',
+  shapeLabel,
+  hasImage = false,
+  canMoveForward = false,
+  canMoveBackward = false,
+  onMoveLayer,
   onPasteFromClipboard,
   onUploadFromFile,
   onRemoveImage,
@@ -901,6 +937,7 @@ export function TextBoxContextMenu({
   onClose,
 }: TextBoxContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const isTextbox = mode === 'textbox';
 
   useEffect(() => {
     // Capture fáze zajistí zavření menu i při kliknutí na prvky se stopPropagation() (plátno, mini-lišta, editor)
@@ -922,8 +959,9 @@ export function TextBoxContextMenu({
     };
   }, [onClose]);
 
+  const estimatedHeight = isTextbox ? (onMoveLayer ? 350 : 210) : 215;
   const left = typeof window !== 'undefined' ? Math.min(x, window.innerWidth - 236) : x;
-  const top = typeof window !== 'undefined' ? Math.min(y, window.innerHeight - 210) : y;
+  const top = typeof window !== 'undefined' ? Math.min(y, window.innerHeight - estimatedHeight) : y;
 
   return (
     <div
@@ -934,60 +972,134 @@ export function TextBoxContextMenu({
       style={{ left: Math.max(8, left), top: Math.max(8, top) }}
       className="fixed z-50 w-56 bg-white border border-slate-200 rounded-lg shadow-lg py-1 text-xs text-slate-700"
     >
-      <button
-        type="button"
-        role="menuitem"
-        onClick={() => {
-          onPasteFromClipboard();
-          onClose();
-        }}
-        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
-      >
-        <ClipboardPaste className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-        Vložit obrázek ze schránky
-      </button>
+      {!isTextbox && shapeLabel && (
+        <div className="px-3 py-1.5 text-[11px] font-medium text-slate-400 border-b border-slate-100 truncate">
+          {shapeLabel}
+        </div>
+      )}
 
-      <button
-        type="button"
-        role="menuitem"
-        onClick={() => {
-          onUploadFromFile();
-          onClose();
-        }}
-        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
-      >
-        <ImagePlus className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-        Nahrát obrázek ze souboru
-      </button>
+      {isTextbox && (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onPasteFromClipboard?.();
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            Vložit obrázek ze schránky
+          </button>
 
-      <button
-        type="button"
-        role="menuitem"
-        disabled={!hasImage}
-        onClick={() => {
-          onRemoveImage();
-          onClose();
-        }}
-        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
-      >
-        <Trash2 className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-        Odebrat obrázek
-      </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onUploadFromFile?.();
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+          >
+            <ImagePlus className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+            Nahrát obrázek ze souboru
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!hasImage}
+            onClick={() => {
+              onRemoveImage?.();
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+            Odebrat obrázek
+          </button>
+
+          <div className="my-1 border-t border-slate-100" />
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onEditContent?.();
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+          >
+            <Pencil className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            Upravit text
+          </button>
+        </>
+      )}
+
+      {onMoveLayer && (
+        <>
+          {isTextbox && <div className="my-1 border-t border-slate-100" />}
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMoveForward}
+            onClick={() => {
+              onMoveLayer('front');
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+          >
+            <ArrowUpToLine className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            Přenést úplně dopředu
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMoveForward}
+            onClick={() => {
+              onMoveLayer('forward');
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+          >
+            <ArrowUp className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            Přenést dopředu
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMoveBackward}
+            onClick={() => {
+              onMoveLayer('backward');
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+          >
+            <ArrowDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            Odeslat dozadu
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!canMoveBackward}
+            onClick={() => {
+              onMoveLayer('back');
+              onClose();
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+          >
+            <ArrowDownToLine className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            Odeslat úplně dozadu
+          </button>
+        </>
+      )}
 
       <div className="my-1 border-t border-slate-100" />
-
-      <button
-        type="button"
-        role="menuitem"
-        onClick={() => {
-          onEditContent();
-          onClose();
-        }}
-        className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-slate-50 hover:text-slate-900 cursor-pointer whitespace-nowrap"
-      >
-        <Pencil className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-        Upravit text
-      </button>
 
       <button
         type="button"
@@ -999,7 +1111,7 @@ export function TextBoxContextMenu({
         className="w-full px-3 py-2 text-left flex items-center gap-2 text-rose-600 hover:bg-rose-50 cursor-pointer whitespace-nowrap"
       >
         <Trash2 className="w-3.5 h-3.5 shrink-0" />
-        Smazat textové pole
+        {isTextbox ? 'Smazat textové pole' : 'Smazat prvek'}
       </button>
     </div>
   );

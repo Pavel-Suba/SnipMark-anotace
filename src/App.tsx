@@ -1,9 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, ChevronDown, Clock, X } from 'lucide-react';
+import { Check, Settings } from 'lucide-react';
 import {
   AnnotationShape,
   AppTab,
-  CAPTURE_DELAY_OPTIONS,
   CaptureDelaySeconds,
   HostSaveResult,
   SavedSnip,
@@ -67,9 +66,9 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [captureDelay, setCaptureDelay] = useState<CaptureDelaySeconds>(0);
   const [captureCountdown, setCaptureCountdown] = useState<number | null>(null);
-  const [delayMenuOpen, setDelayMenuOpen] = useState<boolean>(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
   const captureAbortRef = useRef<AbortController | null>(null);
-  const delayMenuRef = useRef<HTMLDivElement | null>(null);
+  const settingsMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [hostSaveEnabled, setHostSaveEnabled] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -206,11 +205,11 @@ export default function App() {
     []
   );
 
-  // Zavření nabídky zpoždění kliknutím mimo a zrušení odpočtu klávesou Escape
+  // Zavření nabídky nastavení kliknutím mimo a zrušení odpočtu klávesou Escape
   useEffect(() => {
     const handlePointerDown = (event: MouseEvent) => {
-      if (delayMenuRef.current && !delayMenuRef.current.contains(event.target as Node)) {
-        setDelayMenuOpen(false);
+      if (settingsMenuRef.current && !settingsMenuRef.current.contains(event.target as Node)) {
+        setSettingsMenuOpen(false);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -218,7 +217,7 @@ export default function App() {
         if (captureAbortRef.current) {
           captureAbortRef.current.abort();
         }
-        setDelayMenuOpen(false);
+        setSettingsMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', handlePointerDown);
@@ -261,7 +260,7 @@ export default function App() {
       return;
     }
 
-    setDelayMenuOpen(false);
+    setSettingsMenuOpen(false);
     const controller = new AbortController();
     captureAbortRef.current = controller;
 
@@ -456,137 +455,7 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
-      {/* Horní navigační lišta — přesně 3 zóny */}
-      <header className="h-14 px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-8 shrink-0">
-        {/* Zóna 1: Název aplikace */}
-        <a
-          href="#editor"
-          onClick={(e) => {
-            e.preventDefault();
-            setActiveTab('editor');
-          }}
-          className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
-        >
-          SnipMark
-        </a>
-
-        {/* Zóna 2: Navigační odkazy */}
-        <nav aria-label="Hlavní navigace" className="flex items-center gap-6 text-sm font-medium">
-          {(
-            [
-              ['editor', 'Editor'],
-              ['sandbox', 'Ukázková aplikace'],
-              ['embed', 'Napojení'],
-            ] as const
-          ).map(([tabId, label]) => {
-            const active = activeTab === tabId;
-            return (
-              <button
-                key={tabId}
-                type="button"
-                onClick={() => setActiveTab(tabId)}
-                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'border-blue-600 text-slate-900 font-semibold'
-                    : 'border-transparent text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Zóna 3: Jedna primární akce s voličem zpoždění */}
-        <div ref={delayMenuRef} className="relative flex items-center shrink-0">
-          <div className="inline-flex items-stretch rounded-lg shadow-xs">
-            <button
-              type="button"
-              onClick={handleSystemCapture}
-              title={
-                captureCountdown !== null
-                  ? 'Kliknutím zrušíte odpočet (nebo stiskněte Esc)'
-                  : captureDelay > 0
-                  ? `Zachytit obrazovku se zpožděním ${captureDelay} s`
-                  : 'Zachytit obrazovku okamžitě'
-              }
-              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer rounded-l-lg ${
-                captureCountdown !== null
-                  ? 'bg-amber-600 hover:bg-amber-700'
-                  : 'bg-blue-600 hover:bg-blue-700'
-              }`}
-            >
-              {captureCountdown !== null ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-white animate-pulse" aria-hidden="true" />
-                  <span className="font-mono tabular-nums">Fotím za {captureCountdown} s</span>
-                  <X className="w-3.5 h-3.5 opacity-85" />
-                </>
-              ) : (
-                <>
-                  <Camera className="w-3.5 h-3.5" />
-                  Nový výstřižek
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={captureCountdown !== null}
-              onClick={() => setDelayMenuOpen((open) => !open)}
-              aria-haspopup="menu"
-              aria-expanded={delayMenuOpen}
-              aria-label={`Zpoždění snímku: ${captureDelay} sekund`}
-              title="Nastavit zpoždění snímku (pro zachycení tooltipů a hover stavů)"
-              className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-white border-l transition-colors whitespace-nowrap shrink-0 rounded-r-lg cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                captureCountdown !== null
-                  ? 'bg-amber-600 border-amber-500/50'
-                  : 'bg-blue-600 hover:bg-blue-700 border-blue-500/60'
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5" />
-              <span className="font-mono tabular-nums">{captureDelay}s</span>
-              <ChevronDown className="w-3 h-3 opacity-80" />
-            </button>
-          </div>
-
-          {delayMenuOpen && (
-            <div
-              role="menu"
-              className="absolute right-0 top-full mt-1.5 w-44 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-40"
-            >
-              <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
-                Zpoždění snímku
-              </div>
-              {CAPTURE_DELAY_OPTIONS.map((sec) => {
-                const active = captureDelay === sec;
-                return (
-                  <button
-                    key={sec}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={active}
-                    onClick={() => {
-                      setCaptureDelay(sec);
-                      setDelayMenuOpen(false);
-                    }}
-                    className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-blue-50 text-blue-700 font-semibold'
-                        : 'text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span>{sec === 0 ? 'Okamžitě' : `Za ${sec} sekund`}</span>
-                    <span className="font-mono tabular-nums text-[11px] opacity-80">{sec} s</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </header>
-
-      {/* Obsah zvoleného zobrazení */}
+      {/* Obsah zvoleného zobrazení bez horní navigační lišty */}
       <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {activeTab === 'editor' && sourceDataUrl && (
           <AnnotationEditor
@@ -606,6 +475,8 @@ export default function App() {
             onSaveSnip={handleSaveSnip}
             onLoadSnip={handleLoadSnip}
             onDeleteSnip={handleDeleteSnip}
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
           />
         )}
 
@@ -625,6 +496,68 @@ export default function App() {
 
         {activeTab === 'embed' && <EmbedConfigurator onNotify={notify} />}
       </main>
+
+      {/* Přepínání pohledů přes ikonku nastavení i mimo editor */}
+      {activeTab !== 'editor' && (
+        <div ref={settingsMenuRef} className="fixed bottom-4 left-4 z-40">
+          <button
+            type="button"
+            onClick={() => setSettingsMenuOpen((open) => !open)}
+            aria-haspopup="menu"
+            aria-expanded={settingsMenuOpen}
+            aria-label="Nastavení a přepnutí zobrazení"
+            title="Nastavení a přepnutí zobrazení"
+            className={`w-10 h-10 rounded-lg border shadow-md flex items-center justify-center transition-colors cursor-pointer ${
+              settingsMenuOpen
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+
+          {settingsMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Přepnutí zobrazení"
+              className="absolute left-0 bottom-full mb-2 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
+            >
+              <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
+                Zobrazení
+              </div>
+              {(
+                [
+                  ['editor', 'Editor'],
+                  ['sandbox', 'Ukázková aplikace'],
+                  ['embed', 'Napojení'],
+                ] as const
+              ).map(([tabId, label]) => {
+                const active = activeTab === tabId;
+                return (
+                  <button
+                    key={tabId}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    onClick={() => {
+                      setActiveTab(tabId);
+                      setSettingsMenuOpen(false);
+                    }}
+                    className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-blue-50 text-blue-700 font-semibold'
+                        : 'text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+                    }`}
+                  >
+                    <span>{label}</span>
+                    {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {toast && <ToastBanner toast={toast} />}
     </div>
