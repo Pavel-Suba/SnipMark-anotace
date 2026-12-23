@@ -36,6 +36,28 @@ jobs:
       - name: Generate Windows app icons from app-icon.png
         run: npx --yes @tauri-apps/cli@^2 icon src-tauri/app-icon.png
 
+      - name: Sync version from git tag (when pushed with v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "$TAG_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Syncing app version to $TAG_VER from tag $GITHUB_REF_NAME"
+            node -e '
+              const fs = require("fs");
+              const ver = process.argv[1];
+              const confPath = "src-tauri/tauri.conf.json";
+              const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+              conf.version = ver;
+              fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+              const cargoPath = "src-tauri/Cargo.toml";
+              const cargo = fs.readFileSync(cargoPath, "utf8");
+              fs.writeFileSync(cargoPath, cargo.replace(/^(version\s*=\s*")[^"]+(")/m, `$1${ver}$2`));
+            ' "$TAG_VER"
+          else
+            echo "Tag $GITHUB_REF_NAME is not a semver tag; keeping versions from repo."
+          fi
+
       - name: Check signing secret availability
         id: signing
         env:

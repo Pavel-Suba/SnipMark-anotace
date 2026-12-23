@@ -308,7 +308,11 @@ export default function App() {
       }
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : 'Nepodařilo se zkontrolovat aktualizace.';
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err.trim()
+          ? err
+          : 'Nepodařilo se zkontrolovat aktualizace.';
       setUpdateState((prev) => ({
         ...prev,
         status: silent ? 'idle' : 'error',
@@ -347,6 +351,8 @@ export default function App() {
       const msg =
         err instanceof Error
           ? err.message
+          : typeof err === 'string' && err.trim()
+          ? err
           : 'Stažení nebo instalace aktualizace selhala.';
       setUpdateState((prev) => ({
         ...prev,
