@@ -17,6 +17,7 @@ use tauri::{
     WebviewWindowBuilder,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_updater::{Update, UpdaterExt};
 use xcap::{Monitor, Window};
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +112,31 @@ struct PendingCapture {
 pub struct AppCaptureState {
     session: Mutex<Option<CaptureSession>>,
     pending_capture: Mutex<Option<PendingCapture>>,
+}
+
+#[derive(Default)]
+pub struct AppUpdateState {
+    pending_update: Mutex<Option<Update>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub status: String,
+    pub current_version: String,
+    pub version: Option<String>,
+    pub date: Option<String>,
+    pub notes: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressPayload {
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub percent: Option<f64>,
 }
 
 fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -871,11 +897,160 @@ fn trigger_background_capture_session(app: AppHandle) {
     });
 }
 
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_for_update(
+    app: AppHandle,
+    state: State<'_, AppUpdateState>,
+) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    let has_updater_config = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    if !has_updater_config {
+        if let Ok(mut guard) = state.pending_update.lock() {
+            *guard = None;
+        }
+        return Ok(UpdateCheckResult {
+            status: "unconfigured".to_string(),
+            current_version,
+            version: None,
+            date: None,
+            notes: None,
+            message: Some(
+                "Automatické aktualizace ještě nejsou v tomto sestavení aktivovány (chybí podpisový klíč v GitHub Actions)."
+                    .to_string(),
+            ),
+        });
+    }
+
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Nepodařilo se inicializovat aktualizátor: {e}"))?;
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let version = update.version.clone();
+            let date = update.date.map(|d| d.to_string());
+            let notes = update.body.clone();
+            if let Ok(mut guard) = state.pending_update.lock() {
+                *guard = Some(update);
+            }
+            Ok(UpdateCheckResult {
+                status: "available".to_string(),
+                current_version,
+                version: Some(version),
+                date,
+                notes,
+                message: None,
+            })
+        }
+        Ok(None) => {
+            if let Ok(mut guard) = state.pending_update.lock() {
+                *guard = None;
+            }
+            Ok(UpdateCheckResult {
+                status: "up-to-date".to_string(),
+                current_version,
+                version: None,
+                date: None,
+                notes: None,
+                message: Some("Používáte nejnovější verzi aplikace SnipMark.".to_string()),
+            })
+        }
+        Err(e) => {
+            if let Ok(mut guard) = state.pending_update.lock() {
+                *guard = None;
+            }
+            Err(format!("Nepodařilo se zkontrolovat aktualizace: {e}"))
+        }
+    }
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppUpdateState>,
+) -> Result<(), String> {
+    let update = {
+        let mut guard = state
+            .pending_update
+            .lock()
+            .map_err(|_| "Nepodařilo se uzamknout stav aktualizace.".to_string())?;
+        guard.take()
+    };
+
+    let Some(update) = update else {
+        return Err("Není připravena žádná aktualizace ke stažení. Zkontrolujte aktualizace znovu.".to_string());
+    };
+
+    let _ = app.emit(
+        "snipmark://update-progress",
+        UpdateProgressPayload {
+            phase: "downloading".to_string(),
+            downloaded: 0,
+            total: None,
+            percent: Some(0.0),
+        },
+    );
+
+    let app_for_progress = app.clone();
+    let app_for_finish = app.clone();
+    let mut downloaded: u64 = 0;
+
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                downloaded = downloaded.saturating_add(chunk_length as u64);
+                let percent = content_length
+                    .filter(|t| *t > 0)
+                    .map(|total| ((downloaded as f64 / total as f64) * 100.0).min(100.0));
+                let _ = app_for_progress.emit(
+                    "snipmark://update-progress",
+                    UpdateProgressPayload {
+                        phase: "downloading".to_string(),
+                        downloaded,
+                        total: content_length,
+                        percent,
+                    },
+                );
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "snipmark://update-progress",
+                    UpdateProgressPayload {
+                        phase: "installing".to_string(),
+                        downloaded,
+                        total: Some(downloaded),
+                        percent: Some(100.0),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("Stažení nebo instalace aktualizace selhala: {e}"))?;
+
+    app.restart();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppCaptureState::default())
+        .manage(AppUpdateState::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             start_capture_session,
             get_overlay_init_data,
@@ -886,7 +1061,10 @@ pub fn run() {
             commit_monitor_capture,
             commit_window_capture,
             get_pending_capture_summary,
-            complete_capture_action
+            complete_capture_action,
+            get_app_version,
+            check_for_update,
+            download_and_install_update
         ])
         .setup(|app| {
             let capture_item = MenuItem::with_id(

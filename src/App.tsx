@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Settings } from 'lucide-react';
+import { Check, Download, RefreshCw, Settings } from 'lucide-react';
 import {
   AnnotationShape,
   AppTab,
@@ -16,11 +16,20 @@ import {
   startDesktopCaptureSession,
   waitWithCountdown,
 } from './services/captureService';
+import {
+  UpdateState,
+  checkForAppUpdate,
+  createInitialUpdateState,
+  downloadAndInstallAppUpdate,
+  fetchAppVersion,
+  listenForUpdateProgress,
+} from './services/updaterService';
 import AnnotationEditor from './components/AnnotationEditor';
 import DemoSandbox from './components/DemoSandbox';
 import EmbedConfigurator from './components/EmbedConfigurator';
 import DesktopCaptureOverlay from './components/DesktopCaptureOverlay';
 import DesktopCaptureActionPopup from './components/DesktopCaptureActionPopup';
+import UpdateDialog from './components/UpdateDialog';
 
 const STORAGE_KEY = 'snipmark_saved_snips_v1';
 
@@ -67,8 +76,13 @@ export default function App() {
   const [captureDelay, setCaptureDelay] = useState<CaptureDelaySeconds>(0);
   const [captureCountdown, setCaptureCountdown] = useState<number | null>(null);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
+  const [updateState, setUpdateState] = useState<UpdateState>(() => createInitialUpdateState());
+  const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState<boolean>(false);
   const captureAbortRef = useRef<AbortController | null>(null);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
+  const updateStateRef = useRef<UpdateState>(updateState);
+  updateStateRef.current = updateState;
 
   const [hostSaveEnabled, setHostSaveEnabled] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -253,6 +267,126 @@ export default function App() {
       notify(`Obrazovka zachycena (${shot.width} × ${shot.height} px).`, 'success');
     });
   }, [isEmbedMode, isDesktopSubWindow, notify]);
+
+  // Načtení verze, naslouchání průběhu stahování a tichá kontrola aktualizací po startu desktopové aplikace
+  const runUpdateCheck = useCallback(async (silent: boolean) => {
+    const current = updateStateRef.current;
+    if (current.status === 'downloading' || current.status === 'installing') {
+      if (!silent) setUpdateDialogOpen(true);
+      return;
+    }
+
+    if (!silent) {
+      setUpdateDialogOpen(true);
+    }
+
+    setUpdateState((prev) => ({
+      ...prev,
+      status: 'checking',
+      error: null,
+      message: null,
+    }));
+
+    try {
+      const result = await checkForAppUpdate();
+      setUpdateState((prev) => ({
+        ...prev,
+        currentVersion: result.currentVersion || prev.currentVersion,
+        status: result.status,
+        availableVersion: result.status === 'available' ? result.version ?? null : null,
+        releaseDate: result.status === 'available' ? result.date ?? null : null,
+        releaseNotes: result.status === 'available' ? result.notes ?? null : null,
+        message: result.message ?? null,
+        error: null,
+      }));
+      if (result.status === 'available' && silent) {
+        setUpdateBannerDismissed(false);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Nepodařilo se zkontrolovat aktualizace.';
+      setUpdateState((prev) => ({
+        ...prev,
+        status: silent ? 'idle' : 'error',
+        error: silent ? null : msg,
+      }));
+    }
+  }, []);
+
+  const handleOpenOrCheckUpdate = useCallback(() => {
+    const cur = updateStateRef.current;
+    if (
+      cur.status === 'available' ||
+      cur.status === 'downloading' ||
+      cur.status === 'installing'
+    ) {
+      setUpdateDialogOpen(true);
+      return;
+    }
+    void runUpdateCheck(false);
+  }, [runUpdateCheck]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setUpdateDialogOpen(true);
+    setUpdateState((prev) => ({
+      ...prev,
+      status: 'downloading',
+      error: null,
+      downloadedBytes: 0,
+      totalBytes: null,
+      progressPercent: 0,
+    }));
+
+    try {
+      await downloadAndInstallAppUpdate();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Stažení nebo instalace aktualizace selhala.';
+      setUpdateState((prev) => ({
+        ...prev,
+        status: 'error',
+        error: msg,
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isEmbedMode || isDesktopSubWindow) return;
+
+    let cancelled = false;
+    fetchAppVersion().then((version) => {
+      if (!cancelled) {
+        setUpdateState((prev) => ({ ...prev, currentVersion: version }));
+      }
+    });
+
+    const unlistenProgress = listenForUpdateProgress((payload) => {
+      setUpdateState((prev) => ({
+        ...prev,
+        status: payload.phase === 'installing' ? 'installing' : 'downloading',
+        downloadedBytes: payload.downloaded,
+        totalBytes: payload.total ?? prev.totalBytes,
+        progressPercent: payload.percent ?? prev.progressPercent,
+      }));
+    });
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (isTauriDesktop()) {
+      timer = setTimeout(() => {
+        if (!cancelled) {
+          void runUpdateCheck(true);
+        }
+      }, 1500);
+    }
+
+    return () => {
+      cancelled = true;
+      unlistenProgress();
+      if (timer) clearTimeout(timer);
+    };
+  }, [isEmbedMode, isDesktopSubWindow, runUpdateCheck]);
 
   const handleSystemCapture = useCallback(async () => {
     if (captureAbortRef.current) {
@@ -477,6 +611,10 @@ export default function App() {
             onDeleteSnip={handleDeleteSnip}
             activeTab={activeTab}
             onTabChange={setActiveTab}
+            appVersion={updateState.currentVersion}
+            updateAvailableVersion={updateState.availableVersion}
+            updateChecking={updateState.status === 'checking'}
+            onCheckForUpdate={handleOpenOrCheckUpdate}
           />
         )}
 
@@ -506,21 +644,31 @@ export default function App() {
             aria-haspopup="menu"
             aria-expanded={settingsMenuOpen}
             aria-label="Nastavení a přepnutí zobrazení"
-            title="Nastavení a přepnutí zobrazení"
-            className={`w-10 h-10 rounded-lg border shadow-md flex items-center justify-center transition-colors cursor-pointer ${
+            title={
+              updateState.availableVersion
+                ? `Nastavení — dostupná aktualizace v${updateState.availableVersion}`
+                : 'Nastavení a přepnutí zobrazení'
+            }
+            className={`relative w-10 h-10 rounded-lg border shadow-md flex items-center justify-center transition-colors cursor-pointer ${
               settingsMenuOpen
                 ? 'bg-slate-900 text-white border-slate-900'
                 : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
             }`}
           >
             <Settings className="w-4 h-4" />
+            {updateState.availableVersion && (
+              <span
+                aria-hidden="true"
+                className="absolute top-2 right-2 w-2 h-2 rounded-full bg-blue-600 ring-2 ring-white"
+              />
+            )}
           </button>
 
           {settingsMenuOpen && (
             <div
               role="menu"
-              aria-label="Přepnutí zobrazení"
-              className="absolute left-0 bottom-full mb-2 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
+              aria-label="Nastavení a přepnutí zobrazení"
+              className="absolute left-0 bottom-full mb-2 w-56 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
             >
               <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
                 Zobrazení
@@ -554,10 +702,94 @@ export default function App() {
                   </button>
                 );
               })}
+
+              <div className="px-3 py-1.5 mt-1 text-[11px] font-semibold text-slate-500 border-t border-b border-slate-100 flex items-center justify-between">
+                <span>Aplikace</span>
+                <span className="font-mono font-normal text-slate-400">
+                  v{updateState.currentVersion}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSettingsMenuOpen(false);
+                  handleOpenOrCheckUpdate();
+                }}
+                className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                  updateState.availableVersion
+                    ? 'bg-blue-50 text-blue-700 font-semibold hover:bg-blue-100/80'
+                    : 'text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      updateState.status === 'checking' ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>
+                    {updateState.availableVersion
+                      ? `Aktualizovat na v${updateState.availableVersion}`
+                      : updateState.status === 'checking'
+                      ? 'Kontroluji aktualizace...'
+                      : 'Aktualizovat'}
+                  </span>
+                </span>
+                {updateState.availableVersion && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0" />
+                )}
+              </button>
             </div>
           )}
         </div>
       )}
+
+      {updateState.status === 'available' &&
+        updateState.availableVersion &&
+        !updateDialogOpen &&
+        !updateBannerDismissed && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-4 right-4 z-40 flex items-center gap-3 px-3.5 py-2.5 rounded-xl bg-white border border-blue-200 shadow-lg text-xs"
+          >
+            <span className="w-7 h-7 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+              <Download className="w-3.5 h-3.5" />
+            </span>
+            <div className="leading-tight">
+              <p className="font-semibold text-slate-900">
+                Nová verze v{updateState.availableVersion}
+              </p>
+              <p className="text-[11px] text-slate-500">
+                Připravena ke stažení a instalaci
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUpdateDialogOpen(true)}
+              className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white font-semibold hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Aktualizovat
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateBannerDismissed(true)}
+              aria-label="Skrýt upozornění na aktualizaci"
+              className="text-slate-400 hover:text-slate-700 transition-colors cursor-pointer px-1"
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+      <UpdateDialog
+        open={updateDialogOpen}
+        state={updateState}
+        onClose={() => setUpdateDialogOpen(false)}
+        onCheckAgain={() => void runUpdateCheck(false)}
+        onInstallUpdate={() => void handleInstallUpdate()}
+      />
 
       {toast && <ToastBanner toast={toast} />}
     </div>

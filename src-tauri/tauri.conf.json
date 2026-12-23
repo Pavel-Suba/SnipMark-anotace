@@ -40,7 +40,10 @@
       "nsis": {
         "installMode": "currentUser",
         "languages": ["Czech", "English"],
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "customLanguageFiles": {
+          "Czech": "windows/Czech.nsh"
+        }
       }
     }
   }

@@ -27,9 +27,12 @@ import {
   Minus,
   MoreHorizontal,
   MousePointer2,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
   Plus,
   Redo2,
+  RefreshCw,
   Save,
   Settings,
   Square,
@@ -115,6 +118,10 @@ interface AnnotationEditorProps {
   }) => Promise<HostSaveResult>;
   activeTab?: AppTab;
   onTabChange?: (tab: AppTab) => void;
+  appVersion?: string;
+  updateAvailableVersion?: string | null;
+  updateChecking?: boolean;
+  onCheckForUpdate?: () => void;
 }
 
 const PALETTE = [
@@ -269,6 +276,10 @@ export default function AnnotationEditor({
   onHostSave,
   activeTab = 'editor',
   onTabChange,
+  appVersion,
+  updateAvailableVersion,
+  updateChecking,
+  onCheckForUpdate,
 }: AnnotationEditorProps) {
   const [activeTool, setActiveTool] = useState<AnnotationTool>('textbox');
   const [activeColor, setActiveColor] = useState<string>('#ef4444');
@@ -304,6 +315,7 @@ export default function AnnotationEditor({
   const handleApplyCropRef = useRef<() => void>(() => {});
   const [zoom, setZoom] = useState<number>(1);
   const [inspectorTab, setInspectorTab] = useState<'layers' | 'history'>('layers');
+  const [isInspectorOpen, setIsInspectorOpen] = useState<boolean>(true);
   const [openPopover, setOpenPopover] = useState<
     'delay' | 'fill' | 'stroke' | 'highlighter' | 'blur' | 'font' | 'export' | 'more' | 'settings' | null
   >(null);
@@ -336,6 +348,8 @@ export default function AnnotationEditor({
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const leftCoreRef = useRef<HTMLDivElement | null>(null);
   const embedActionsRef = useRef<HTMLDivElement | null>(null);
+  const inspectorToggleRef = useRef<HTMLButtonElement | null>(null);
+  const hasMountedInspectorRef = useRef<boolean>(false);
   const overflowItemRefs = useRef<
     Partial<Record<'save' | 'export' | 'upload' | 'zoom' | 'history' | 'copy', HTMLElement | null>>
   >({});
@@ -468,6 +482,18 @@ export default function AnnotationEditor({
     fitCanvasToViewport();
   }, [fitCanvasToViewport, imgLoadedVersion]);
 
+  // Přepočet pozice plátna při skrytí/zobrazení pravého bočního panelu
+  useEffect(() => {
+    if (!hasMountedInspectorRef.current) {
+      hasMountedInspectorRef.current = true;
+      return;
+    }
+    const rafId = requestAnimationFrame(() => {
+      applyCenteredStage(zoomRef.current);
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isInspectorOpen, applyCenteredStage]);
+
   // Zavření otevřených popoverů lišty a nastavení kliknutím mimo nebo klávesou Escape
   useEffect(() => {
     if (!openPopover) return;
@@ -519,6 +545,10 @@ export default function AnnotationEditor({
       isEmbedMode && embedActionsRef.current && embedActionsRef.current.offsetWidth > 0
         ? embedActionsRef.current.offsetWidth + 8
         : 0;
+    const inspectorToggleWidth =
+      inspectorToggleRef.current && inspectorToggleRef.current.offsetWidth > 0
+        ? inspectorToggleRef.current.offsetWidth + 6
+        : 0;
     const itemGap = 6;
     const sectionGap = 12;
     const moreBtnWidth = 76;
@@ -528,14 +558,21 @@ export default function AnnotationEditor({
       0
     );
 
-    if (coreWidth + embedWidth + sectionGap + totalItemsWidth <= available) {
+    if (coreWidth + embedWidth + inspectorToggleWidth + sectionGap + totalItemsWidth <= available) {
       setOverflowKeys((prev) => (prev.length === 0 ? prev : []));
       return;
     }
 
     // Něco se nevejde — rezervujeme místo pro tlačítko „Více“ a postupně skrýváme zprava/podle priority
     const nextHidden: Array<'save' | 'export' | 'upload' | 'zoom' | 'history' | 'copy'> = [];
-    let usedWidth = coreWidth + embedWidth + sectionGap + totalItemsWidth + moreBtnWidth + itemGap;
+    let usedWidth =
+      coreWidth +
+      embedWidth +
+      inspectorToggleWidth +
+      sectionGap +
+      totalItemsWidth +
+      moreBtnWidth +
+      itemGap;
 
     for (const key of order) {
       if (usedWidth <= available) break;
@@ -3381,6 +3418,26 @@ export default function AnnotationEditor({
           )}
             </div>
           )}
+
+          <button
+            ref={inspectorToggleRef}
+            type="button"
+            onClick={() => setIsInspectorOpen((prev) => !prev)}
+            aria-expanded={isInspectorOpen}
+            aria-label={isInspectorOpen ? 'Skrýt pravý panel' : 'Zobrazit pravý panel'}
+            title={isInspectorOpen ? 'Skrýt pravý panel' : 'Zobrazit pravý panel'}
+            className={`hidden lg:inline-flex items-center justify-center p-1.5 rounded-lg border transition-colors cursor-pointer shrink-0 ${
+              isInspectorOpen
+                ? 'bg-slate-100 text-slate-900 border-slate-300 hover:bg-slate-200/70'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {isInspectorOpen ? (
+              <PanelRightClose className="w-4 h-4" />
+            ) : (
+              <PanelRightOpen className="w-4 h-4" />
+            )}
+          </button>
         </div>
       </div>
 
@@ -3447,21 +3504,31 @@ export default function AnnotationEditor({
                 aria-haspopup="menu"
                 aria-expanded={openPopover === 'settings'}
                 aria-label="Nastavení a přepnutí zobrazení"
-                title="Nastavení a přepnutí zobrazení"
-                className={`w-10 h-10 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                title={
+                  updateAvailableVersion
+                    ? `Nastavení — dostupná aktualizace v${updateAvailableVersion}`
+                    : 'Nastavení a přepnutí zobrazení'
+                }
+                className={`relative w-10 h-10 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
                   openPopover === 'settings'
                     ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
                 <Settings className="w-4 h-4" />
+                {updateAvailableVersion && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-2 right-2 w-2 h-2 rounded-full bg-blue-600 ring-2 ring-white"
+                  />
+                )}
               </button>
 
               {openPopover === 'settings' && (
                 <div
                   role="menu"
-                  aria-label="Přepnutí zobrazení"
-                  className="absolute left-full bottom-2 ml-2 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
+                  aria-label="Nastavení a přepnutí zobrazení"
+                  className="absolute left-full bottom-2 ml-2 w-56 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-50"
                 >
                   <div className="px-3 py-1.5 text-[11px] font-semibold text-slate-500 border-b border-slate-100">
                     Zobrazení
@@ -3495,6 +3562,48 @@ export default function AnnotationEditor({
                       </button>
                     );
                   })}
+
+                  {onCheckForUpdate && (
+                    <>
+                      <div className="px-3 py-1.5 mt-1 text-[11px] font-semibold text-slate-500 border-t border-b border-slate-100 flex items-center justify-between">
+                        <span>Aplikace</span>
+                        {appVersion && (
+                          <span className="font-mono font-normal text-slate-400">
+                            v{appVersion}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setOpenPopover(null);
+                          onCheckForUpdate();
+                        }}
+                        className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                          updateAvailableVersion
+                            ? 'bg-blue-50 text-blue-700 font-semibold hover:bg-blue-100/80'
+                            : 'text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 shrink-0 ${updateChecking ? 'animate-spin' : ''}`}
+                          />
+                          <span>
+                            {updateAvailableVersion
+                              ? `Aktualizovat na v${updateAvailableVersion}`
+                              : updateChecking
+                              ? 'Kontroluji aktualizace...'
+                              : 'Aktualizovat'}
+                          </span>
+                        </span>
+                        {updateAvailableVersion && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0" />
+                        )}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -4349,6 +4458,7 @@ export default function AnnotationEditor({
         </div>
 
         {/* Pravý inspektor (Vrstvy / Historie) */}
+        {isInspectorOpen && (
         <aside className="hidden lg:flex w-72 bg-white border-l border-slate-200 flex-col shrink-0">
           <div className="p-3 border-b border-slate-200">
             <div className="flex items-center p-0.5 bg-slate-100 rounded-lg">
@@ -4890,6 +5000,7 @@ export default function AnnotationEditor({
             </div>
           )}
         </aside>
+        )}
       </div>
 
       {/* Kontextové menu pravého tlačítka pro všechny prvky */}
