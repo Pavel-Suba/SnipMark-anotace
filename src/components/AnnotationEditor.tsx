@@ -252,6 +252,79 @@ function getShapeTypeLabel(type: AnnotationShape['type'], shapeKind?: RectShapeK
   }
 }
 
+interface ViewportVisibleRect {
+  visLeft: number;
+  visTop: number;
+  visRight: number;
+  visBottom: number;
+}
+
+/**
+ * Vypočítá pozici plovoucí lišty (v lokálních souřadnicích plátna) tak, aby byla vždy
+ * čitelná a dostupná uvnitř aktuálně viditelného výřezu viewportu i při scrollování a zoomu.
+ */
+function computeFloatingBarPosition(
+  rect: { x: number; y: number; width: number; height: number },
+  barWidth: number,
+  barHeight: number,
+  viewport: ViewportVisibleRect,
+  options?: {
+    align?: 'left' | 'center';
+    gap?: number;
+    preferInsideTopIfTall?: boolean;
+    fallbackToBottom?: boolean;
+  }
+): { left: number; top: number; maxWidth: number } {
+  const pad = 10;
+  const gap = options?.gap ?? 8;
+  const align = options?.align ?? 'center';
+  const vpWidth = Math.max(120, viewport.visRight - viewport.visLeft);
+  const maxWidth = Math.max(120, vpWidth - pad * 2);
+  const effectiveBarWidth = Math.min(barWidth, maxWidth);
+
+  const minLeft = viewport.visLeft + pad;
+  const maxLeft = Math.max(minLeft, viewport.visRight - effectiveBarWidth - pad);
+  const minTop = viewport.visTop + pad;
+  const maxTop = Math.max(minTop, viewport.visBottom - barHeight - pad);
+
+  const idealLeft =
+    align === 'left'
+      ? rect.x + 4
+      : rect.x + rect.width / 2 - effectiveBarWidth / 2;
+  const left = Math.max(minLeft, Math.min(maxLeft, idealLeft));
+
+  const aboveTop = rect.y - barHeight - gap;
+  const belowTop = rect.y + rect.height + gap;
+  const insideTop = rect.y + pad;
+  const insideBottom = rect.y + rect.height - barHeight - pad;
+  const fitsVertically = (t: number) => t >= minTop && t <= maxTop;
+
+  let top: number;
+  if (fitsVertically(aboveTop)) {
+    top = aboveTop;
+  } else if (
+    options?.preferInsideTopIfTall &&
+    rect.height > barHeight * 2.5 &&
+    fitsVertically(insideTop)
+  ) {
+    top = insideTop;
+  } else if (fitsVertically(belowTop)) {
+    top = belowTop;
+  } else if (fitsVertically(insideBottom)) {
+    top = insideBottom;
+  } else if (options?.fallbackToBottom) {
+    top = maxTop;
+  } else {
+    top = Math.max(minTop, Math.min(maxTop, aboveTop));
+  }
+
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    maxWidth: Math.round(maxWidth),
+  };
+}
+
 export default function AnnotationEditor({
   sourceDataUrl,
   imageWidth,
@@ -341,6 +414,18 @@ export default function AnnotationEditor({
   const [historyPast, setHistoryPast] = useState<AnnotationShape[][]>([]);
   const [historyFuture, setHistoryFuture] = useState<AnnotationShape[][]>([]);
 
+  const cropBarRef = useRef<HTMLDivElement | null>(null);
+  const shapeBarRef = useRef<HTMLDivElement | null>(null);
+  const [viewportRect, setViewportRect] = useState<ViewportVisibleRect>({
+    visLeft: 0,
+    visTop: 0,
+    visRight: 1200,
+    visBottom: 800,
+  });
+  const [floatingBarWidths, setFloatingBarWidths] = useState<{ crop: number; shape: number }>({
+    crop: 268,
+    shape: 300,
+  });
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -414,6 +499,28 @@ export default function AnnotationEditor({
     img.src = sourceDataUrl;
   }, [sourceDataUrl]);
 
+  const syncViewportRect = useCallback(() => {
+    const vp = viewportRef.current;
+    const wrap = canvasWrapRef.current;
+    if (!vp || !wrap) return;
+    const wrapLeft = (parseFloat(wrap.style.left) || 24) + wrap.clientLeft;
+    const wrapTop = (parseFloat(wrap.style.top) || 24) + wrap.clientTop;
+    const next: ViewportVisibleRect = {
+      visLeft: Math.round(vp.scrollLeft - wrapLeft),
+      visTop: Math.round(vp.scrollTop - wrapTop),
+      visRight: Math.round(vp.scrollLeft - wrapLeft + vp.clientWidth),
+      visBottom: Math.round(vp.scrollTop - wrapTop + vp.clientHeight),
+    };
+    setViewportRect((prev) =>
+      prev.visLeft === next.visLeft &&
+      prev.visTop === next.visTop &&
+      prev.visRight === next.visRight &&
+      prev.visBottom === next.visBottom
+        ? prev
+        : next
+    );
+  }, []);
+
   const applyCenteredStage = useCallback((targetZoom: number) => {
     const vp = viewportRef.current;
     const stage = stageRef.current;
@@ -435,7 +542,8 @@ export default function AnnotationEditor({
     wrap.style.top = `${padTop}px`;
     vp.scrollLeft = Math.max(0, Math.round((stageW - vpW) / 2));
     vp.scrollTop = Math.max(0, Math.round((stageH - vpH) / 2));
-  }, [imageWidth, imageHeight]);
+    syncViewportRect();
+  }, [imageWidth, imageHeight, syncViewportRect]);
 
   // Automatické přizpůsobení zoomu při změně rozměrů obrázku
   const fitCanvasToViewport = useCallback(() => {
@@ -671,6 +779,7 @@ export default function AnnotationEditor({
       wrap.style.top = `${padTop}px`;
       vp.scrollLeft = targetScrollLeft;
       vp.scrollTop = targetScrollTop;
+      syncViewportRect();
       return;
     }
 
@@ -684,7 +793,56 @@ export default function AnnotationEditor({
     const curTop = parseFloat(wrap.style.top) || 24;
     stage.style.width = `${Math.max(vpW, curLeft + w + 24)}px`;
     stage.style.height = `${Math.max(vpH, curTop + h + 24)}px`;
-  }, [zoom, imageWidth, imageHeight, applyCenteredStage]);
+    syncViewportRect();
+  }, [zoom, imageWidth, imageHeight, applyCenteredStage, syncViewportRect]);
+
+  // Průběžná synchronizace viditelné oblasti plátna při scrollování a změně velikosti okna
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    let rafId = 0;
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncViewportRect();
+      });
+    };
+    syncViewportRect();
+    vp.addEventListener('scroll', scheduleSync, { passive: true });
+    const observer = new ResizeObserver(scheduleSync);
+    observer.observe(vp);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      vp.removeEventListener('scroll', scheduleSync);
+      observer.disconnect();
+    };
+  }, [syncViewportRect]);
+
+  // Změření skutečné šířky aktivních plovoucích lišt pro přesné přichycení k okraji viewportu
+  const hasCropBar = Boolean(
+    activeTool === 'crop' && cropRect && cropRect.width >= 4 && cropRect.height >= 4
+  );
+  useLayoutEffect(() => {
+    const measuredCrop = cropBarRef.current?.offsetWidth ?? 0;
+    const measuredShape = shapeBarRef.current?.offsetWidth ?? 0;
+    setFloatingBarWidths((prev) => {
+      const nextCrop = measuredCrop > 0 ? measuredCrop : prev.crop;
+      const nextShape = measuredShape > 0 ? measuredShape : prev.shape;
+      if (Math.abs(nextCrop - prev.crop) <= 2 && Math.abs(nextShape - prev.shape) <= 2) {
+        return prev;
+      }
+      return { crop: nextCrop, shape: nextShape };
+    });
+  }, [
+    hasCropBar,
+    cropRect?.width,
+    cropRect?.height,
+    selectedShape?.id,
+    selectedShape?.type,
+    selectedShape?.shapeKind,
+    selectedShape?.fillColor,
+  ]);
 
   // Ovládání kolečka myši nad plátnem: kolečko (zoom ke kurzoru), Ctrl+kolečko (vertikální posun), Alt+kolečko (horizontální posun)
   useEffect(() => {
@@ -3769,7 +3927,18 @@ export default function AnnotationEditor({
               const ch = cropRect.height * zoom;
               const isSmallerThanImage =
                 cropRect.width < imageWidth - 1 || cropRect.height < imageHeight - 1;
-              const labelInsideTop = cy < 42;
+              const cropBarPos = computeFloatingBarPosition(
+                { x: cx, y: cy, width: cw, height: ch },
+                floatingBarWidths.crop,
+                38,
+                viewportRect,
+                {
+                  align: 'left',
+                  gap: 8,
+                  preferInsideTopIfTall: true,
+                  fallbackToBottom: true,
+                }
+              );
 
               return (
                 <div className="pointer-events-none absolute inset-0 z-20">
@@ -3791,40 +3960,6 @@ export default function AnnotationEditor({
                         className="pointer-events-auto absolute inset-2 cursor-move"
                       />
                     )}
-
-                    {/* Plovoucí lišta s rozměry + Použít ořez (Enter) + Zrušit (Esc) */}
-                    <div
-                      onPointerDown={(e) => e.stopPropagation()}
-                      className={`pointer-events-auto absolute left-1 z-30 flex items-center gap-1.5 bg-slate-900/95 text-white p-1 pl-2 rounded-lg shadow-lg border border-slate-700 whitespace-nowrap ${
-                        labelInsideTop ? 'top-2' : '-top-10'
-                      }`}
-                    >
-                      <span className="text-[11px] font-mono tabular-nums text-slate-100 pr-0.5">
-                        {Math.round(cropRect.width)} × {Math.round(cropRect.height)} px
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleApplyCrop}
-                        disabled={cropRect.width < 20 || cropRect.height < 20}
-                        title="Použít ořez (Enter)"
-                        className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-40 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        Použít ořez
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCropRect(null);
-                          setCropAspectRatio(null);
-                          setActiveTool('select');
-                        }}
-                        title="Zrušit ořez (Esc)"
-                        className="px-2 py-1 text-xs font-medium text-slate-200 hover:text-white hover:bg-slate-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        Zrušit
-                      </button>
-                    </div>
 
                     {/* Jemná mřížka třetin při výřezu */}
                     <div className="pointer-events-none absolute inset-0 opacity-35">
@@ -3902,6 +4037,44 @@ export default function AnnotationEditor({
                       <span className="w-1.5 h-7 bg-white border border-slate-900/60 rounded-full shadow-sm" />
                     </button>
                   </div>
+
+                  {/* Plovoucí lišta s rozměry + Použít ořez (Enter) + Zrušit (Esc) vždy uvnitř viditelného výřezu */}
+                  <div
+                    ref={cropBarRef}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    style={{
+                      left: cropBarPos.left,
+                      top: cropBarPos.top,
+                      maxWidth: cropBarPos.maxWidth,
+                    }}
+                    className="pointer-events-auto absolute z-30 flex items-center gap-1.5 bg-slate-900/95 text-white p-1 pl-2 rounded-lg shadow-lg border border-slate-700 whitespace-nowrap overflow-x-auto"
+                  >
+                    <span className="text-[11px] font-mono tabular-nums text-slate-100 pr-0.5">
+                      {Math.round(cropRect.width)} × {Math.round(cropRect.height)} px
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleApplyCrop}
+                      disabled={cropRect.width < 20 || cropRect.height < 20}
+                      title="Použít ořez (Enter)"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-40 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      Použít ořez
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCropRect(null);
+                        setCropAspectRatio(null);
+                        setActiveTool('select');
+                      }}
+                      title="Zrušit ořez (Esc)"
+                      className="px-2 py-1 text-xs font-medium text-slate-200 hover:text-white hover:bg-slate-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Zrušit
+                    </button>
+                  </div>
                 </div>
               );
             })()}
@@ -3912,8 +4085,17 @@ export default function AnnotationEditor({
               const y1 = (selectedShape.y ?? 0) * zoom;
               const x2 = (selectedShape.arrowEndX ?? selectedShape.x ?? 0) * zoom;
               const y2 = (selectedShape.arrowEndY ?? selectedShape.y ?? 0) * zoom;
-              const midX = (x1 + x2) / 2;
-              const topY = Math.max(8, Math.min(y1, y2) - 44);
+              const arrowBoxX = Math.min(x1, x2);
+              const arrowBoxY = Math.min(y1, y2);
+              const arrowBoxW = Math.abs(x2 - x1);
+              const arrowBoxH = Math.abs(y2 - y1);
+              const arrowBarPos = computeFloatingBarPosition(
+                { x: arrowBoxX, y: arrowBoxY, width: arrowBoxW, height: arrowBoxH },
+                floatingBarWidths.shape,
+                34,
+                viewportRect,
+                { align: 'center', gap: 12 }
+              );
 
               return (
                 <>
@@ -3934,11 +4116,16 @@ export default function AnnotationEditor({
                     } absolute z-30 w-[18px] h-[18px] rounded-full bg-amber-400 border-2 border-slate-900 shadow cursor-grab active:cursor-grabbing`}
                   />
                   <div
+                    ref={shapeBarRef}
                     onPointerDown={(e) => e.stopPropagation()}
-                    style={{ left: Math.max(132, Math.min(scaledW - 132, midX)), top: topY }}
+                    style={{
+                      left: arrowBarPos.left,
+                      top: arrowBarPos.top,
+                      maxWidth: arrowBarPos.maxWidth,
+                    }}
                     className={`${
                       interactionMode === 'none' ? 'pointer-events-auto' : 'pointer-events-none'
-                    } absolute z-30 -translate-x-1/2 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-md border border-slate-700 flex items-center gap-1 whitespace-nowrap`}
+                    } absolute z-30 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-md border border-slate-700 flex items-center gap-1 whitespace-nowrap overflow-x-auto`}
                   >
                     <button
                       type="button"
@@ -4105,19 +4292,27 @@ export default function AnnotationEditor({
                     );
                   })()}
 
-                  {/* Plovoucí mini-lišta nad vybraným tvarem */}
+                  {/* Plovoucí mini-lišta nad vybraným tvarem (vždy uvnitř viditelného výřezu) */}
+                  {(() => {
+                    const shapeBarPos = computeFloatingBarPosition(
+                      { x: bx, y: by, width: bw, height: bh },
+                      floatingBarWidths.shape,
+                      34,
+                      viewportRect,
+                      { align: 'center', gap: 10 }
+                    );
+                    return (
                   <div
+                    ref={shapeBarRef}
                     onPointerDown={(e) => e.stopPropagation()}
                     style={{
-                      left: Math.max(
-                        selectedShape.type === 'rect' ? 236 : 156,
-                        Math.min(scaledW - (selectedShape.type === 'rect' ? 236 : 156), bx + bw / 2)
-                      ),
-                      top: Math.max(8, by - 44),
+                      left: shapeBarPos.left,
+                      top: shapeBarPos.top,
+                      maxWidth: shapeBarPos.maxWidth,
                     }}
                     className={`${
                       interactionMode === 'none' ? 'pointer-events-auto' : 'pointer-events-none'
-                    } absolute z-30 -translate-x-1/2 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-md border border-slate-700 flex items-center gap-1 whitespace-nowrap`}
+                    } absolute z-30 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-md border border-slate-700 flex items-center gap-1 whitespace-nowrap overflow-x-auto`}
                   >
                     {selectedShape.type === 'blur' && (
                       <>
@@ -4450,6 +4645,8 @@ export default function AnnotationEditor({
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                    );
+                  })()}
                 </>
               );
             })()}
