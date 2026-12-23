@@ -9,7 +9,11 @@ import {
   SavedSnip,
 } from './types';
 import { createStarterPreviewDataUrl } from './services/annotationRenderer';
-import { captureSystemScreen, getImageDimensions } from './services/captureService';
+import {
+  captureSystemScreen,
+  getImageDimensions,
+  listenForDesktopCaptures,
+} from './services/captureService';
 import AnnotationEditor from './components/AnnotationEditor';
 import DemoSandbox from './components/DemoSandbox';
 import EmbedConfigurator from './components/EmbedConfigurator';
@@ -215,6 +219,24 @@ export default function App() {
       captureAbortRef.current?.abort();
     };
   }, []);
+
+  // Příjem nativních snímků obrazovky z desktopové Tauri verze (Ctrl+Shift+S / tray ikona)
+  useEffect(() => {
+    if (isEmbedMode) return;
+    return listenForDesktopCaptures((shot) => {
+      setSourceDataUrl(shot.dataUrl);
+      setImageWidth(shot.width);
+      setImageHeight(shot.height);
+      const timeLabel = new Date().toLocaleTimeString('cs-CZ', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      setSnipTitle(`Snímek obrazovky · ${timeLabel}`);
+      setShapes([]);
+      setActiveTab('editor');
+      notify(`Obrazovka zachycena (${shot.width} × ${shot.height} px).`, 'success');
+    });
+  }, [isEmbedMode, notify]);
 
   const handleSystemCapture = useCallback(async () => {
     if (captureAbortRef.current) {

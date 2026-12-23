@@ -92,9 +92,79 @@ export function waitWithCountdown(
   });
 }
 
+interface TauriCapturePayload {
+  dataUrl: string;
+  width: number;
+  height: number;
+  monitorName?: string;
+}
+
+interface TauriGlobalApi {
+  core?: {
+    invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event?: {
+    listen?: <T>(
+      event: string,
+      handler: (event: { payload: T }) => void
+    ) => Promise<() => void>;
+  };
+}
+
+function getTauriApi(): TauriGlobalApi | null {
+  if (typeof window === 'undefined') return null;
+  const api = (window as unknown as { __TAURI__?: TauriGlobalApi }).__TAURI__;
+  return api?.core?.invoke ? api : null;
+}
+
 /**
- * Zachytí obrazovku / okno / záložku (včetně aktuální karty) přes nativní prohlížečové API getDisplayMedia ve vyšším rozlišení.
- * Při nastaveném zpoždění otevře stream ihned (kvůli user gesture), poté běží odpočet a teprve na nule vyřízne snímek.
+ * Vrací true, pokud aplikace běží v desktopovém Tauri (.exe) kontejneru.
+ */
+export function isTauriDesktop(): boolean {
+  return getTauriApi() !== null;
+}
+
+/**
+ * Přihlásí se k odběru snímků spuštěných globální zkratkou (Ctrl+Shift+S) nebo z tray ikony v Tauri.
+ */
+export function listenForDesktopCaptures(
+  onCapture: (shot: { dataUrl: string; width: number; height: number; monitorName?: string }) => void
+): () => void {
+  const api = getTauriApi();
+  if (!api?.event?.listen) {
+    return () => {};
+  }
+
+  let unlistenFn: (() => void) | null = null;
+  let cancelled = false;
+
+  api.event
+    .listen<TauriCapturePayload>('snipmark://capture-ready', (event) => {
+      if (event?.payload?.dataUrl) {
+        onCapture(event.payload);
+      }
+    })
+    .then((unlisten) => {
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    })
+    .catch(() => {
+      // Pokud Tauri event listener není dostupný, tiše ignorujeme
+    });
+
+  return () => {
+    cancelled = true;
+    unlistenFn?.();
+  };
+}
+
+/**
+ * Zachytí obrazovku / okno / záložku.
+ * - V desktopové verzi (Tauri .exe) skryje okno SnipMark a nativně sejme celou obrazovku mimo aplikaci bez dialogu prohlížeče.
+ * - V prohlížeči použije getDisplayMedia ve vyšším rozlišení.
  */
 export async function captureSystemScreen(
   options?: CaptureCountdownOptions
@@ -103,6 +173,26 @@ export async function captureSystemScreen(
   width: number;
   height: number;
 }> {
+  const tauriApi = getTauriApi();
+  if (tauriApi?.core?.invoke) {
+    const delaySeconds = Math.max(0, Math.round(options?.delaySeconds ?? 0));
+    if (delaySeconds > 0) {
+      await waitWithCountdown(delaySeconds, options?.onCountdownTick, options?.signal);
+    }
+    if (options?.signal?.aborted) {
+      throw createCaptureAbortError();
+    }
+    const shot = await tauriApi.core.invoke<TauriCapturePayload>('capture_primary_screen', {
+      hideWindow: true,
+      delayMs: 0,
+    });
+    return {
+      dataUrl: shot.dataUrl,
+      width: shot.width,
+      height: shot.height,
+    };
+  }
+
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     throw new Error('Tento prohlížeč nepodporuje nativní snímání obrazovky.');
   }
