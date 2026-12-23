@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppWindow, Check, Crop, Monitor, Search, X } from 'lucide-react';
+import { AlertTriangle, AppWindow, Check, Crop, Monitor, ScrollText, Search, X } from 'lucide-react';
 import {
   cancelDesktopCaptureSession,
   commitDesktopMonitorCapture,
@@ -12,6 +12,8 @@ import {
   getOverlayInitData,
   listenDesktopEvent,
   setDesktopOverlayMode,
+  setDesktopOverlayScrollMode,
+  startDesktopScrollingWindowCapture,
 } from '../services/captureService';
 
 interface DesktopCaptureOverlayProps {
@@ -34,6 +36,7 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
   const [hoveredWindowId, setHoveredWindowId] = useState<number | null>(null);
   const [windowSearch, setWindowSearch] = useState('');
   const [showWindowList, setShowWindowList] = useState(true);
+  const [scrollWindowEnabled, setScrollWindowEnabled] = useState(false);
   const [isCommitting, setIsCommitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -54,6 +57,7 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
         ) {
           setMode(data.initialMode);
         }
+        setScrollWindowEnabled(Boolean(data.scrollWindowEnabled));
         const primary = data.monitors.find((m) => m.isPrimary) ?? data.monitors[0];
         if (primary) {
           setActiveMonitorId(primary.id);
@@ -92,9 +96,19 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
       }
     );
 
+    const unlistenScrollMode = listenDesktopEvent<boolean>(
+      'snipmark://overlay-scroll-mode',
+      (enabled) => {
+        if (typeof enabled === 'boolean') {
+          setScrollWindowEnabled(enabled);
+        }
+      }
+    );
+
     return () => {
       unlistenMode();
       unlistenActive();
+      unlistenScrollMode();
     };
   }, []);
 
@@ -155,16 +169,34 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
     });
   }, [initData, isCommitting]);
 
+  const handleToggleScrollWindow = useCallback(() => {
+    setScrollWindowEnabled((prev) => {
+      const next = !prev;
+      setDesktopOverlayScrollMode(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const handleCommitWindow = useCallback(
     (windowId: number) => {
       if (isCommitting) return;
       setIsCommitting(true);
-      commitDesktopWindowCapture(windowId).catch((err) => {
-        setErrorText(err instanceof Error ? err.message : 'Zachycení okna selhalo.');
+      setErrorText(null);
+      const request = scrollWindowEnabled
+        ? startDesktopScrollingWindowCapture(windowId)
+        : commitDesktopWindowCapture(windowId);
+      request.catch((err) => {
+        setErrorText(
+          err instanceof Error
+            ? err.message
+            : scrollWindowEnabled
+            ? 'Spuštění rolujícího snímání selhalo.'
+            : 'Zachycení okna selhalo.'
+        );
         setIsCommitting(false);
       });
     },
-    [isCommitting]
+    [isCommitting, scrollWindowEnabled]
   );
 
   // Okna viditelná na tomto monitoru s přepočtem do % rozměru viewportu
@@ -463,6 +495,12 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
             </span>
             <span className="mx-1.5 text-slate-500">·</span>
             <span>{hoveredWindowOverlay.info.title}</span>
+            {scrollWindowEnabled && (
+              <>
+                <span className="mx-1.5 text-slate-500">·</span>
+                <span className="text-amber-300 font-medium">Rolující snímek</span>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -579,7 +617,66 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
 
           {/* Seznam otevřených oken v režimu Okno aplikace */}
           {mode === 'window' && (
-            <div className="w-[460px] max-w-[92vw] rounded-xl bg-slate-900/96 border border-slate-700/90 shadow-2xl overflow-hidden text-slate-100">
+            <div className="w-[480px] max-w-[92vw] rounded-xl bg-slate-900/96 border border-slate-700/90 shadow-2xl overflow-hidden text-slate-100">
+              {/* Přepínač rolujícího snímání dlouhé stránky / dokumentu */}
+              <div className="px-3.5 py-2.5 border-b border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <ScrollText
+                    className={`w-4 h-4 shrink-0 ${
+                      scrollWindowEnabled ? 'text-blue-400' : 'text-slate-400'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-white">
+                      Rolující snímek (dlouhá stránka)
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {scrollWindowEnabled
+                        ? 'Kliknutím na okno spustíte automatické posouvání dolů'
+                        : 'Zapněte pro zachycení obsahu okna, který je nutné scrollovat'}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={scrollWindowEnabled}
+                  disabled={isCommitting}
+                  onClick={handleToggleScrollWindow}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                    scrollWindowEnabled
+                      ? 'bg-blue-600 border-blue-500'
+                      : 'bg-slate-800 border-slate-700 hover:border-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                      scrollWindowEnabled ? 'translate-x-5.5' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Upozornění na dlouhé dokumenty a bezpečnostní pojistku 15 000 px */}
+              {scrollWindowEnabled && (
+                <div className="px-3.5 py-2.5 border-b border-amber-500/30 bg-amber-950/65 flex items-start gap-2.5 text-[11px] leading-relaxed text-amber-100">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <p>
+                    <span className="font-semibold text-amber-200">
+                      Pozor na velmi dlouhé dokumenty a webové stránky:
+                    </span>{' '}
+                    snímání se automaticky pozastaví na bezpečnostním limitu{' '}
+                    <span className="font-mono tabular-nums font-semibold text-white">
+                      15 000 px
+                    </span>{' '}
+                    (cca 12–15 obrazovek), kde zvolíte ukončení nebo pokračování. Během rolování
+                    nehýbejte myší; kdykoli jej zrušíte klávesou{' '}
+                    <span className="font-mono font-semibold text-white">Esc</span>.
+                  </p>
+                </div>
+              )}
+
               <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800">
                 <div className="relative flex-1">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />

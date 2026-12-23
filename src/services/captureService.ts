@@ -122,6 +122,7 @@ export interface DesktopOverlayInitData {
   monitors: DesktopMonitorInfo[];
   windows: DesktopWindowInfo[];
   initialMode: string;
+  scrollWindowEnabled: boolean;
 }
 
 export interface DesktopQuickActionSummary {
@@ -129,6 +130,20 @@ export interface DesktopQuickActionSummary {
   width: number;
   height: number;
   title: string;
+  notice?: string | null;
+}
+
+export interface DesktopScrollCaptureStatus {
+  phase: 'running' | 'paused_limit' | 'finishing' | 'error';
+  windowTitle: string;
+  appName: string;
+  capturedWidth: number;
+  capturedHeight: number;
+  currentLimitPx: number;
+  hardMaxPx: number;
+  canContinue: boolean;
+  steps: number;
+  message?: string | null;
 }
 
 export interface DesktopRegionRatio {
@@ -242,6 +257,10 @@ export async function setDesktopOverlayMode(mode: DesktopCaptureMode): Promise<v
   await invokeTauri<void>('set_overlay_mode', { mode });
 }
 
+export async function setDesktopOverlayScrollMode(enabled: boolean): Promise<void> {
+  await invokeTauri<void>('set_overlay_scroll_mode', { enabled });
+}
+
 export async function focusDesktopOverlayMonitor(monitorId: number): Promise<void> {
   await invokeTauri<void>('focus_overlay_monitor', { monitorId });
 }
@@ -263,6 +282,20 @@ export async function commitDesktopMonitorCapture(monitorId: number): Promise<vo
 
 export async function commitDesktopWindowCapture(windowId: number): Promise<void> {
   await invokeTauri<void>('commit_window_capture', { windowId });
+}
+
+export async function startDesktopScrollingWindowCapture(windowId: number): Promise<void> {
+  await invokeTauri<void>('start_scrolling_window_capture', { windowId });
+}
+
+export async function getDesktopScrollCaptureStatus(): Promise<DesktopScrollCaptureStatus> {
+  return invokeTauri<DesktopScrollCaptureStatus>('get_scroll_capture_status');
+}
+
+export async function controlDesktopScrollCapture(
+  action: 'continue' | 'finish' | 'cancel'
+): Promise<void> {
+  await invokeTauri<void>('control_scroll_capture', { action });
 }
 
 export async function getPendingCaptureSummary(): Promise<DesktopQuickActionSummary> {

@@ -110,6 +110,12 @@ export default function DesktopCaptureActionPopup() {
         </button>
       </div>
 
+      {summary?.notice && !errorText && (
+        <div className="px-2.5 py-1 rounded bg-slate-800/90 border border-slate-700/80 text-[11px] text-slate-200 truncate">
+          {summary.notice}
+        </div>
+      )}
+
       {errorText && (
         <div className="px-2.5 py-1 rounded bg-rose-950/90 border border-rose-700/60 text-[11px] text-rose-100 truncate">
           {errorText}

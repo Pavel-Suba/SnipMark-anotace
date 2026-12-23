@@ -1,13 +1,19 @@
+mod scroll_capture;
+
 use arboard::{Clipboard, ImageData};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use rfd::FileDialog;
+use scroll_capture::{
+    close_scroll_hud_window, run_scrolling_capture_workflow, ScrollCaptureStatusPayload,
+    ScrollCommand, ScrollControl,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -64,6 +70,7 @@ pub struct OverlayInitData {
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<WindowInfo>,
     pub initial_mode: String,
+    pub scroll_window_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +80,7 @@ pub struct QuickActionSummary {
     pub width: u32,
     pub height: u32,
     pub title: String,
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,11 +98,12 @@ struct StoredMonitor {
     backdrop_data_url: String,
 }
 
-struct CaptureSession {
+pub(crate) struct CaptureSession {
     monitors: Vec<StoredMonitor>,
     windows: Vec<WindowInfo>,
     main_was_visible: bool,
     active_mode: String,
+    scroll_window_enabled: bool,
 }
 
 struct PendingCapture {
@@ -104,14 +113,16 @@ struct PendingCapture {
     width: u32,
     height: u32,
     title: String,
+    notice: Option<String>,
     source_monitor_name: String,
     main_was_visible: bool,
 }
 
 #[derive(Default)]
 pub struct AppCaptureState {
-    session: Mutex<Option<CaptureSession>>,
+    pub(crate) session: Mutex<Option<CaptureSession>>,
     pending_capture: Mutex<Option<PendingCapture>>,
+    pub(crate) scroll_control: Mutex<Option<Arc<ScrollControl>>>,
 }
 
 #[derive(Default)]
@@ -163,7 +174,46 @@ fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Res
     Ok(jpg_bytes)
 }
 
-fn crop_rgba_buffer(
+fn build_popup_preview_data_url(
+    rgba: &[u8],
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> String {
+    // U velmi vysokých nebo velkých snímků vytvoříme rychlou miniaturu pro malé akční okno
+    let max_dim = 320u32;
+    if width <= max_dim && height <= max_dim {
+        return format!("data:image/png;base64,{}", STANDARD.encode(png_bytes));
+    }
+
+    let scale = (max_dim as f64 / width.max(1) as f64)
+        .min(max_dim as f64 / height.max(1) as f64)
+        .min(1.0);
+    let tw = ((width as f64 * scale).round() as u32).max(1);
+    let th = ((height as f64 * scale).round() as u32).max(1);
+
+    let mut thumb_rgba = Vec::with_capacity((tw as usize) * (th as usize) * 4);
+    for ty in 0..th {
+        let sy = (((ty as u64) * (height as u64)) / (th as u64)).min((height - 1) as u64) as usize;
+        for tx in 0..tw {
+            let sx = (((tx as u64) * (width as u64)) / (tw as u64)).min((width - 1) as u64) as usize;
+            let idx = (sy * (width as usize) + sx) * 4;
+            if idx + 3 < rgba.len() {
+                thumb_rgba.extend_from_slice(&rgba[idx..idx + 4]);
+            } else {
+                thumb_rgba.extend_from_slice(&[15, 23, 42, 255]);
+            }
+        }
+    }
+
+    if let Ok(jpg) = encode_rgba_to_jpeg(&thumb_rgba, tw, th, 85) {
+        format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpg))
+    } else {
+        format!("data:image/png;base64,{}", STANDARD.encode(png_bytes))
+    }
+}
+
+pub(crate) fn crop_rgba_buffer(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,
@@ -231,7 +281,7 @@ fn find_monitor_for_rect(
     monitors.first().map(|m| m.id)
 }
 
-fn close_all_capture_overlays(app: &AppHandle) {
+pub(crate) fn close_all_capture_overlays(app: &AppHandle) {
     let windows = app.webview_windows();
     for (label, win) in windows {
         if label.starts_with("capture-overlay-") {
@@ -248,7 +298,7 @@ fn close_quick_action_window(app: &AppHandle) {
     }
 }
 
-fn restore_main_window(app: &AppHandle) {
+pub(crate) fn restore_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -259,11 +309,12 @@ fn restore_main_window(app: &AppHandle) {
 fn open_quick_action_popup(
     app: &AppHandle,
     target_monitor: Option<&MonitorInfo>,
+    has_notice: bool,
 ) -> Result<(), String> {
     close_quick_action_window(app);
 
     let popup_w: u32 = 432;
-    let popup_h: u32 = 176;
+    let popup_h: u32 = if has_notice { 204 } else { 176 };
 
     let win = WebviewWindowBuilder::new(
         app,
@@ -296,7 +347,7 @@ fn open_quick_action_popup(
     Ok(())
 }
 
-fn finalize_and_show_action_popup(
+pub(crate) fn finalize_and_show_action_popup(
     app: &AppHandle,
     rgba: Vec<u8>,
     width: u32,
@@ -305,9 +356,11 @@ fn finalize_and_show_action_popup(
     source_monitor_name: String,
     target_monitor: Option<MonitorInfo>,
     main_was_visible: bool,
+    notice: Option<String>,
 ) -> Result<(), String> {
     let png_bytes = encode_rgba_to_png(&rgba, width, height)?;
-    let preview_data_url = format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes));
+    let preview_data_url = build_popup_preview_data_url(&rgba, &png_bytes, width, height);
+    let has_notice = notice.is_some();
 
     {
         let state = app.state::<AppCaptureState>();
@@ -319,6 +372,7 @@ fn finalize_and_show_action_popup(
                 width,
                 height,
                 title,
+                notice,
                 source_monitor_name,
                 main_was_visible,
             });
@@ -330,10 +384,20 @@ fn finalize_and_show_action_popup(
     }
 
     close_all_capture_overlays(app);
-    open_quick_action_popup(app, target_monitor.as_ref())
+    close_scroll_hud_window(app);
+    open_quick_action_popup(app, target_monitor.as_ref(), has_notice)
 }
 
 fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), String> {
+    {
+        let state = app.state::<AppCaptureState>();
+        if let Ok(mut scroll_slot) = state.scroll_control.lock() {
+            if let Some(ctrl) = scroll_slot.take() {
+                ctrl.send_command(ScrollCommand::Cancel);
+            }
+        }
+    }
+    close_scroll_hud_window(app);
     close_all_capture_overlays(app);
     close_quick_action_window(app);
 
@@ -464,6 +528,7 @@ fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), 
                 windows: window_infos,
                 main_was_visible,
                 active_mode: "region".to_string(),
+                scroll_window_enabled: false,
             });
         };
     }
@@ -536,6 +601,7 @@ async fn get_overlay_init_data(
         monitors,
         windows: session.windows.clone(),
         initial_mode: session.active_mode.clone(),
+        scroll_window_enabled: session.scroll_window_enabled,
     })
 }
 
@@ -551,6 +617,21 @@ async fn set_overlay_mode(
         }
     }
     let _ = app.emit("snipmark://overlay-mode", mode);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_overlay_scroll_mode(
+    app: AppHandle,
+    state: State<'_, AppCaptureState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.session.lock() {
+        if let Some(ref mut session) = *guard {
+            session.scroll_window_enabled = enabled;
+        }
+    }
+    let _ = app.emit("snipmark://overlay-scroll-mode", enabled);
     Ok(())
 }
 
@@ -638,6 +719,7 @@ async fn commit_region_capture(
             monitor_info.name.clone(),
             Some(monitor_info),
             main_was_visible,
+            None,
         )
     })
     .await
@@ -681,6 +763,7 @@ async fn commit_monitor_capture(app: AppHandle, monitor_id: u32) -> Result<(), S
             monitor_info.name.clone(),
             Some(monitor_info),
             main_was_visible,
+            None,
         )
     })
     .await
@@ -769,10 +852,78 @@ async fn commit_window_capture(app: AppHandle, window_id: u32) -> Result<(), Str
             win_meta.app_name,
             target_monitor,
             main_was_visible,
+            None,
         )
     })
     .await
     .map_err(|e| format!("Chyba zachycení okna: {e}"))?
+}
+
+#[tauri::command]
+async fn start_scrolling_window_capture(app: AppHandle, window_id: u32) -> Result<(), String> {
+    let (win_meta, target_monitor, main_was_visible) = {
+        let state = app.state::<AppCaptureState>();
+        let guard = state
+            .session
+            .lock()
+            .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "Relace snímání již byla ukončena.".to_string())?;
+
+        let win_info = session
+            .windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .cloned()
+            .ok_or_else(|| "Vybrané okno nebylo nalezeno.".to_string())?;
+
+        let mon = win_info
+            .monitor_id
+            .and_then(|mid| session.monitors.iter().find(|m| m.info.id == mid))
+            .or_else(|| session.monitors.first())
+            .map(|m| m.info.clone());
+
+        (win_info, mon, session.main_was_visible)
+    };
+
+    run_scrolling_capture_workflow(app, win_meta, target_monitor, main_was_visible)
+}
+
+#[tauri::command]
+async fn get_scroll_capture_status(
+    state: State<'_, AppCaptureState>,
+) -> Result<ScrollCaptureStatusPayload, String> {
+    let guard = state
+        .scroll_control
+        .lock()
+        .map_err(|_| "Nepodařilo se načíst stav rolujícího snímání.".to_string())?;
+    let control = guard
+        .as_ref()
+        .ok_or_else(|| "Rolující snímání není aktivní.".to_string())?;
+    Ok(control.current_status())
+}
+
+#[tauri::command]
+async fn control_scroll_capture(
+    state: State<'_, AppCaptureState>,
+    action: String,
+) -> Result<(), String> {
+    let cmd = match action.as_str() {
+        "continue" => ScrollCommand::Continue,
+        "finish" => ScrollCommand::Finish,
+        "cancel" => ScrollCommand::Cancel,
+        _ => return Err("Neznámý příkaz pro rolující snímání.".to_string()),
+    };
+
+    let guard = state
+        .scroll_control
+        .lock()
+        .map_err(|_| "Nepodařilo se uzamknout řízení rolování.".to_string())?;
+    if let Some(control) = guard.as_ref() {
+        control.send_command(cmd);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -792,6 +943,7 @@ async fn get_pending_capture_summary(
         width: pending.width,
         height: pending.height,
         title: pending.title.clone(),
+        notice: pending.notice.clone(),
     })
 }
 
@@ -831,8 +983,9 @@ async fn complete_capture_action(app: AppHandle, action: String) -> Result<(), S
             .map_err(|e| format!("Chyba vlákna schránky: {e}"))??;
         }
         "edit" => {
+            let full_data_url = format!("data:image/png;base64,{}", STANDARD.encode(&capture.png_bytes));
             let payload = CaptureResult {
-                data_url: capture.preview_data_url,
+                data_url: full_data_url,
                 width: capture.width,
                 height: capture.height,
                 monitor_name: capture.source_monitor_name,
@@ -1055,11 +1208,15 @@ pub fn run() {
             start_capture_session,
             get_overlay_init_data,
             set_overlay_mode,
+            set_overlay_scroll_mode,
             focus_overlay_monitor,
             cancel_capture_session,
             commit_region_capture,
             commit_monitor_capture,
             commit_window_capture,
+            start_scrolling_window_capture,
+            get_scroll_capture_status,
+            control_scroll_capture,
             get_pending_capture_summary,
             complete_capture_action,
             get_app_version,

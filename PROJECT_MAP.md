@@ -20,15 +20,17 @@ Tento soubor slouží jako přesná mapa architektury aplikace pro rychlé a ús
 - `/src/components/LivePageOverlay.tsx` — Živá průhledná anotační vrstva přímo nad DOMem stránky s přetažitelnou lištou, nástrojem Text (`T`), výřezem oblasti, úpravou velikosti, paprskem se šipkou, `backdrop-filter: blur(...)`, `Ctrl+C` kopírováním, uložením PNG/JPG i otevřením v editoru.
 - `/src/components/DemoSandbox.tsx` — Ukázková webová aplikace (přehled faktur s e-maily a IBANy) pro okamžité vyzkoušení živé vrstvy i zachycení do editoru.
 - `/src/components/EmbedConfigurator.tsx` — Konfigurátor propojovacího tlačítka a režimu spuštění (`live` / `editor` / `both`), generátor `<script>` tagu, bookmarkletu pro cizí weby, vlastního tlačítka, promptu pro vibe-coding a živý test plovoucí lišty i `iframe` + `postMessage`.
-- `/src/components/DesktopCaptureOverlay.tsx` — Celoobrazovkový zamrzlý náhled pro desktopovou Tauri verzi (otevírá se současně na všech připojených monitorech) s přímým výběrem oblasti myší, plovoucí horní lištou (Oblast / Celý monitor / Okno aplikace / přepínač monitorů) a vyhledávatelným seznamem oken.
-- `/src/components/DesktopCaptureActionPopup.tsx` — Kompaktní bezrámečkové akční okno po pořízení desktopového výstřižku s náhledem a třemi tlačítky s ikonami (`Kopírovat`, `Editovat`, `Uložit`) a klávesovými zkratkami (`C`, `E`/`Enter`, `S`, `Esc`).
+- `/src/components/DesktopCaptureOverlay.tsx` — Celoobrazovkový zamrzlý náhled pro desktopovou Tauri verzi (otevírá se současně na všech připojených monitorech) s přímým výběrem oblasti myší, plovoucí horní lištou (Oblast / Celý monitor / Okno aplikace / přepínač monitorů), vyhledávatelným seznamem oken, přepínačem **Rolující snímek (dlouhá stránka)** a výstrahou pro dlouhé dokumenty.
+- `/src/components/DesktopCaptureActionPopup.tsx` — Kompaktní bezrámečkové akční okno po pořízení desktopového výstřižku s náhledem, případnou poznámkou o limitu/krocích a třemi tlačítky s ikonami (`Kopírovat`, `Editovat`, `Uložit`) a klávesovými zkratkami (`C`, `E`/`Enter`, `S`, `Esc`).
+- `/src/components/DesktopScrollCaptureHud.tsx` — Plovoucí bezrámečkové kontrolní okno (`?mode=capture-scroll`) pro živý průběh rolujícího snímání okna (aktuální rozměry, počet kroků, průběh k limitu, okamžité dokončení/zrušení) a rozhodovací stav při dosažení bezpečnostní pojistky 15 000 px (`Ukončit a použít`, `Pokračovat (+15k)`, `Zrušit`).
 - `/src/components/UpdateDialog.tsx` — Modální dialog aktualizací SnipMark pro všechny stavy (`checking`, `up-to-date`, `available`, `downloading` s průběhem, `installing`, `unconfigured`, `error`).
 - `/src-tauri/tauri.conf.json` — Konfigurace Tauri v2 desktopové aplikace pro Windows (`NSIS` instalátor v režimu `currentUser` do `AppData\Local\Programs\SnipMark`, bez admin práv, čeština + angličtina přes `customLanguageFiles`).
 - `/src-tauri/windows/Czech.nsh` — Kompletní český jazykový soubor (UTF-8 bez BOM — Tauri bundler přidá BOM automaticky) pro všechny vlastní texty Tauri v2 NSIS instalátoru a odinstalátoru.
-- `/src-tauri/Cargo.toml` — Rust závislosti pro desktopové jádro (`tauri`, `tauri-plugin-global-shortcut`, `tauri-plugin-updater`, `xcap`, `image`, `base64`, `arboard`, `rfd`).
+- `/src-tauri/Cargo.toml` — Rust závislosti pro desktopové jádro (`tauri`, `tauri-plugin-global-shortcut`, `tauri-plugin-updater`, `xcap`, `image`, `base64`, `arboard`, `rfd`, na Windows `windows-sys`).
 - `/src-tauri/build.rs` — Build skript Tauri pro vložení manifestu a ikon při kompilaci.
 - `/src-tauri/src/main.rs` — Windows vstupní bod bez konzolového okna (`windows_subsystem = "windows"`).
-- `/src-tauri/src/lib.rs` — Rust backend pro vícemonitorové zamrzlé snímání (`xcap::Monitor` + `xcap::Window`), ořez oblasti, akční okno (`arboard` schránka / `rfd` uložení na disk / otevření editoru), tray ikonu, globální zkratku `Ctrl+Shift+S` a samo-aktualizaci (`tauri-plugin-updater`).
+- `/src-tauri/src/lib.rs` — Rust backend pro vícemonitorové zamrzlé snímání (`xcap::Monitor` + `xcap::Window`), ořez oblasti, řízení rolujícího snímání, akční okno (`arboard` schránka / `rfd` uložení na disk / otevření editoru), tray ikonu, globální zkratku `Ctrl+Shift+S` a samo-aktualizaci (`tauri-plugin-updater`).
+- `/src-tauri/src/scroll_capture.rs` — Rust engine pro rolující snímání okna na Windows (Win32 aktivace okna, odesílání kolečka myši `SendInput`, globální `Esc`, detekce pevných hlaviček/patiček a ignorování posuvníku, překryvové slepování řádků a vícevrstvá bezpečnostní pojistka 15 000 px / tvrdý strop 45 000 px).
 - `/src-tauri/capabilities/default.json` — Tauri v2 oprávnění hlavního okna, všech overlay oken (`capture-*`), globálních zkratek a aktualizátoru (`updater:default`).
 - `/src-tauri/app-icon.png` — Zdrojová 512×512 PNG ikona aplikace SnipMark pro automatické vygenerování `.ico` a PNG ikon v Tauri.
 - `/.github/workflows/build-windows.yml` — GitHub Actions workflow pro automatické sestavení Windows `.exe` instalátoru (`SnipMark_*_x64-setup.exe`), podepisování a publikaci `latest.json` na GitHub Release.
@@ -51,7 +53,16 @@ Tento soubor slouží jako přesná mapa architektury aplikace pro rychlé a ús
 | Upravit globální typografii, barvy nebo pozadí plátna | `/src/index.css`, `/index.html` |
 | Upravit konfiguraci Windows `.exe` instalátoru, název, verzi nebo `currentUser` režim | `/src-tauri/tauri.conf.json`, `/src-tauri/Cargo.toml` |
 | Upravit vícemonitorové zamrzlé snímání, výběr oblasti/monitoru/okna, tray ikonu nebo `Ctrl+Shift+S` | `/src-tauri/src/lib.rs`, `/src/components/DesktopCaptureOverlay.tsx`, `/src/services/captureService.ts` |
+| Upravit rolující snímání okna, detekci pevných lišt, slepování, pojistku 15 000 px / 45 000 px nebo plovoucí HUD | `/src-tauri/src/scroll_capture.rs`, `/src/components/DesktopScrollCaptureHud.tsx`, `/src/components/DesktopCaptureOverlay.tsx`, `/src-tauri/src/lib.rs`, `/src/services/captureService.ts` |
 | Upravit malé po-snímkové okno (`Kopírovat`, `Editovat`, `Uložit`), schránku nebo dialog uložení | `/src/components/DesktopCaptureActionPopup.tsx`, `/src-tauri/src/lib.rs` |
 | Upravit automatické sestavení `.exe` instalátoru na GitHubu | `/.github/workflows/build-windows.yml` |
 | Upravit kontrolu aktualizací, průběh stahování, restart nebo dialog aktualizací | `/src/services/updaterService.ts`, `/src/components/UpdateDialog.tsx`, `/src-tauri/src/lib.rs`, `/src/App.tsx` |
 | Upravit české texty Windows NSIS instalátoru a odinstalátoru | `/src-tauri/windows/Czech.nsh`, `/src-tauri/tauri.conf.json` |
+
+## Pravidlo pro vydání nové verze (Auto-update)
+
+Při přípravě nové verze desktopové aplikace pro vydání na GitHub Releases **vždy zvednout číslo verze shodně v obou souborech** (např. z `1.1.0` na `1.2.0`):
+- `/src-tauri/tauri.conf.json` → `"version": "X.Y.Z"`
+- `/src-tauri/Cargo.toml` → `version = "X.Y.Z"`
+
+*(Bez zvýšení verze v obou souborech nainstalovaná aplikace nepozná, že existuje novější vydání.)*

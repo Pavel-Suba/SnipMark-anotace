@@ -1,6 +1,6 @@
 [package]
 name = "snipmark"
-version = "1.1.0"
+version = "1.2.0"
 description = "SnipMark — desktopový nástroj pro snímání a anotaci obrazovky"
 authors = ["SnipMark"]
 edition = "2021"
@@ -23,3 +23,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 base64 = "0.22"
 arboard = "3"
 rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }

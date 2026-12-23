@@ -29,6 +29,7 @@ import DemoSandbox from './components/DemoSandbox';
 import EmbedConfigurator from './components/EmbedConfigurator';
 import DesktopCaptureOverlay from './components/DesktopCaptureOverlay';
 import DesktopCaptureActionPopup from './components/DesktopCaptureActionPopup';
+import DesktopScrollCaptureHud from './components/DesktopScrollCaptureHud';
 import UpdateDialog from './components/UpdateDialog';
 
 const STORAGE_KEY = 'snipmark_saved_snips_v1';
@@ -54,7 +55,10 @@ export default function App() {
   }, []);
 
   const isEmbedMode = appMode === 'embed';
-  const isDesktopSubWindow = appMode === 'capture-overlay' || appMode === 'capture-action';
+  const isDesktopSubWindow =
+    appMode === 'capture-overlay' ||
+    appMode === 'capture-action' ||
+    appMode === 'capture-scroll';
 
   const [activeTab, setActiveTab] = useState<AppTab>('editor');
   const [sourceDataUrl, setSourceDataUrl] = useState<string>('');
@@ -541,6 +545,10 @@ export default function App() {
 
   if (appMode === 'capture-action') {
     return <DesktopCaptureActionPopup />;
+  }
+
+  if (appMode === 'capture-scroll') {
+    return <DesktopScrollCaptureHud />;
   }
 
   if (isEmbedMode) {
