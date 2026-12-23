@@ -300,7 +300,7 @@ fn finalize_and_show_action_popup(
         // Uvolníme paměť všech zamrzlých monitorů okamžitě po výběru
         if let Ok(mut session) = state.session.lock() {
             *session = None;
-        }
+        };
     }
 
     close_all_capture_overlays(app);
@@ -439,7 +439,7 @@ fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), 
                 main_was_visible,
                 active_mode: "region".to_string(),
             });
-        }
+        };
     }
 
     // Otevřeme bezrámečkové zamrzlé overlay okno současně na KAŽDÉM připojeném monitoru
