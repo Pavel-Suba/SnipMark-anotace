@@ -134,7 +134,7 @@ export interface DesktopQuickActionSummary {
 }
 
 export interface DesktopScrollCaptureStatus {
-  phase: 'running' | 'paused_limit' | 'finishing' | 'error';
+  phase: 'running' | 'paused_mouse' | 'paused_limit' | 'finishing' | 'error';
   windowTitle: string;
   appName: string;
   capturedWidth: number;

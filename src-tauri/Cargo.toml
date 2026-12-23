@@ -1,6 +1,6 @@
 [package]
 name = "snipmark"
-version = "1.2.0"
+version = "1.2.2"
 description = "SnipMark — desktopový nástroj pro snímání a anotaci obrazovky"
 authors = ["SnipMark"]
 edition = "2021"

@@ -56,7 +56,7 @@ export default function DesktopScrollCaptureHud() {
       if (isSending) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        sendAction('cancel');
+        sendAction('finish');
       } else if (event.key === 'Enter' && status?.phase === 'paused_limit') {
         event.preventDefault();
         sendAction('finish');
@@ -67,6 +67,7 @@ export default function DesktopScrollCaptureHud() {
   }, [isSending, sendAction, status?.phase]);
 
   const isPausedAtLimit = status?.phase === 'paused_limit';
+  const isPausedByMouse = status?.phase === 'paused_mouse';
   const isFinishing = status?.phase === 'finishing';
   const capturedWidth = status?.capturedWidth ?? 0;
   const capturedHeight = status?.capturedHeight ?? 0;
@@ -99,6 +100,8 @@ export default function DesktopScrollCaptureHud() {
                 ? 'Dosažen bezpečnostní limit'
                 : isFinishing
                 ? 'Skládání výsledného snímku…'
+                : isPausedByMouse
+                ? 'Rolování pozastaveno'
                 : 'Rolující snímek probíhá'}
             </div>
             <div className="mt-0.5 text-xs text-slate-400 truncate">
@@ -111,8 +114,8 @@ export default function DesktopScrollCaptureHud() {
           type="button"
           disabled={isSending || isFinishing}
           onClick={() => sendAction('cancel')}
-          title="Zrušit rolující snímek (Esc)"
-          aria-label="Zrušit"
+          title="Zahodit rozpracovaný snímek"
+          aria-label="Zahodit"
           className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
         >
           <X className="w-4 h-4" />
@@ -143,10 +146,15 @@ export default function DesktopScrollCaptureHud() {
 
         <p
           className={`text-[11px] leading-snug ${
-            isPausedAtLimit ? 'text-amber-200' : 'text-slate-400'
+            isPausedAtLimit
+              ? 'text-amber-200'
+              : isPausedByMouse
+              ? 'text-blue-200'
+              : 'text-slate-400'
           }`}
         >
-          {status?.message || 'Nehýbejte myší. Klávesa Esc okamžitě zruší.'}
+          {status?.message ||
+            'Klávesa Esc nebo tlačítko Dokončit teď ukončí rolování a otevře nabídku.'}
         </p>
       </div>
 
@@ -157,7 +165,7 @@ export default function DesktopScrollCaptureHud() {
             type="button"
             disabled={isSending}
             onClick={() => sendAction('finish')}
-            title="Ukončit snímání a použít dosud nasnímaný obrázek (Enter)"
+            title="Ukončit snímání a použít dosud nasnímaný obrázek (Enter / Esc)"
             className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <Check className="w-3.5 h-3.5 shrink-0" />
@@ -181,34 +189,34 @@ export default function DesktopScrollCaptureHud() {
             type="button"
             disabled={isSending}
             onClick={() => sendAction('cancel')}
-            title="Zahodit rozpracovaný snímek (Esc)"
+            title="Zahodit rozpracovaný snímek"
             className="inline-flex items-center justify-center px-2.5 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-700/80 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
-            Zrušit
+            Zahodit
           </button>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="flex items-center gap-2.5">
           <button
             type="button"
             disabled={isSending || isFinishing}
             onClick={() => sendAction('finish')}
-            title="Zastavit rolování a použít dosud nasnímanou část"
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            title="Ukončit rolování a otevřít nabídku Kopírovat / Editovat / Uložit (Esc)"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <Square className="w-3.5 h-3.5 shrink-0" />
-            <span>Dokončit teď</span>
+            <span>Dokončit teď (Esc)</span>
           </button>
 
           <button
             type="button"
             disabled={isSending || isFinishing}
             onClick={() => sendAction('cancel')}
-            title="Okamžitě zrušit rolující snímek (Esc)"
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            title="Zahodit dosud nasnímaný obsah bez uložení"
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <X className="w-3.5 h-3.5 shrink-0" />
-            <span>Zrušit (Esc)</span>
+            <span>Zahodit</span>
           </button>
         </div>
       )}

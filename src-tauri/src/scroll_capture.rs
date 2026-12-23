@@ -16,17 +16,19 @@ pub const CHECKPOINT_HEIGHT_PX: u32 = 15_000;
 /// Absolutní horní strop výšky (ochrana RAM a WebView2 při opakovaném pokračování).
 pub const HARD_MAX_HEIGHT_PX: u32 = 45_000;
 
-/// Maximální počet kroků kolečka v jednom 15 000px úseku.
-const MAX_STEPS_PER_SEGMENT: u32 = 60;
+/// Maximální počet kroků kolečka v jednom 15 000px úseku (dostatečná rezerva i pro jemné scrollování v PDF/Wordu).
+const MAX_STEPS_PER_SEGMENT: u32 = 300;
 
 /// Maximální délka trvání jednoho úseku v sekundách.
-const MAX_SEGMENT_SECONDS: u64 = 45;
+const MAX_SEGMENT_SECONDS: u64 = 120;
 
 /// Počet po sobě jdoucích bezezměnných kroků pro rozpoznání konce stránky.
 const STALL_FRAMES_TO_FINISH: u32 = 2;
 
-/// Počet otočení kolečka myši za jeden krok (3–4 zářezy = plynulý posun s bezpečným překryvem).
-const WHEEL_NOTCHES_PER_STEP: i32 = 4;
+/// Výchozí a hraniční počet zářezů kolečka myši za jeden krok (adaptivně se přizpůsobuje podle aplikace).
+const INITIAL_WHEEL_NOTCHES: i32 = 4;
+const MIN_WHEEL_NOTCHES: i32 = 2;
+const MAX_WHEEL_NOTCHES: i32 = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollCommand {
@@ -123,7 +125,8 @@ impl ScrollControl {
             };
             guard = next_guard;
             if is_escape_pressed() {
-                return ScrollCommand::Cancel;
+                wait_for_escape_release();
+                return ScrollCommand::Finish;
             }
         }
     }
@@ -131,14 +134,14 @@ impl ScrollControl {
 
 #[cfg(target_os = "windows")]
 mod win_input {
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, POINT};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
         VK_ESCAPE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, IsIconic, IsWindow, SetCursorPos, SetForegroundWindow, ShowWindow,
-        SW_RESTORE,
+        BringWindowToTop, GetCursorPos, IsIconic, IsWindow, SetCursorPos, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
     };
 
     pub fn focus_window_and_center_cursor(window_id: u32, cx: i32, cy: i32) {
@@ -155,9 +158,19 @@ mod win_input {
         }
     }
 
-    pub fn send_wheel_down(notches: i32, cx: i32, cy: i32) {
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
         unsafe {
-            let _ = SetCursorPos(cx, cy);
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                Some((pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn send_wheel_down(notches: i32) {
+        unsafe {
             let delta: i32 = -notches * 120;
             let input = INPUT {
                 r#type: INPUT_MOUSE,
@@ -184,7 +197,10 @@ mod win_input {
 #[cfg(not(target_os = "windows"))]
 mod win_input {
     pub fn focus_window_and_center_cursor(_window_id: u32, _cx: i32, _cy: i32) {}
-    pub fn send_wheel_down(_notches: i32, _cx: i32, _cy: i32) {}
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+        None
+    }
+    pub fn send_wheel_down(_notches: i32) {}
     pub fn is_escape_pressed() -> bool {
         false
     }
@@ -194,11 +210,40 @@ fn is_escape_pressed() -> bool {
     win_input::is_escape_pressed()
 }
 
+fn wait_for_escape_release() {
+    let start = Instant::now();
+    while is_escape_pressed() && start.elapsed() < Duration::from_millis(450) {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn close_scroll_hud_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("capture-scroll") {
         let _ = win.hide();
         let _ = win.close();
     }
+}
+
+fn position_hud_bottom_right(win: &tauri::WebviewWindow, m: &MonitorInfo, hud_w: u32, hud_h: u32) {
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let (phys_w, phys_h) = win
+        .outer_size()
+        .map(|s| (s.width as i32, s.height as i32))
+        .unwrap_or_else(|_| {
+            (
+                ((hud_w as f64) * scale).round() as i32,
+                ((hud_h as f64) * scale).round() as i32,
+            )
+        });
+    let margin = (20.0 * scale).round() as i32;
+    let taskbar_pad = (48.0 * scale).round() as i32;
+    let min_x = m.x + 8;
+    let max_x = (m.x + (m.width as i32) - phys_w - 8).max(min_x);
+    let min_y = m.y + 8;
+    let max_y = (m.y + (m.height as i32) - phys_h - 8).max(min_y);
+    let px = (m.x + (m.width as i32) - phys_w - margin).clamp(min_x, max_x);
+    let py = (m.y + (m.height as i32) - phys_h - margin - taskbar_pad).clamp(min_y, max_y);
+    let _ = win.set_position(PhysicalPosition::new(px, py));
 }
 
 fn open_scroll_hud_window(
@@ -226,19 +271,52 @@ fn open_scroll_hud_window(
     .map_err(|e| format!("Nepodařilo se otevřít stavové okno rolování: {e}"))?;
 
     if let Some(m) = target_monitor {
-        let scale = win.scale_factor().unwrap_or(1.0);
-        let phys_w = ((hud_w as f64) * scale).round() as i32;
-        let phys_h = ((hud_h as f64) * scale).round() as i32;
-        let margin = (24.0 * scale).round() as i32;
-        let px = m.x + (m.width as i32) - phys_w - margin;
-        let py = m.y + (m.height as i32) - phys_h - margin - (44.0 * scale).round() as i32;
-        let _ = win.set_position(PhysicalPosition::new(px.max(m.x + 8), py.max(m.y + 8)));
+        // 1. Nejprve přesuneme okno na cílový monitor, aby mu Windows přiřadil jeho skutečné DPI
+        let _ = win.set_position(PhysicalPosition::new(m.x + 24, m.y + 24));
+        // 2. Zarovnání do pravého dolního rohu podle reálné fyzické velikosti
+        position_hud_bottom_right(&win, m, hud_w, hud_h);
+        let _ = win.show();
+        // 3. Druhé doladění po zobrazení pro případ, že Windows upravil rozměr okna po show()
+        position_hud_bottom_right(&win, m, hud_w, hud_h);
     } else {
         let _ = win.center();
+        let _ = win.show();
     }
 
-    let _ = win.show();
     Ok(())
+}
+
+fn get_hud_screen_rect(app: &AppHandle) -> Option<(i32, i32, i32, i32)> {
+    let win = app.get_webview_window("capture-scroll")?;
+    let pos = win.outer_position().ok()?;
+    let size = win.outer_size().ok()?;
+    Some((
+        pos.x,
+        pos.y,
+        pos.x + (size.width as i32),
+        pos.y + (size.height as i32),
+    ))
+}
+
+fn is_cursor_ready_for_scroll(app: &AppHandle, win_meta: &WindowInfo) -> bool {
+    let Some((cx, cy)) = win_input::get_cursor_pos() else {
+        return true;
+    };
+
+    // Pokud uživatel najede myší na stavové okno HUD (nebo do 20px nájezdové zóny), necháme myš volnou
+    if let Some((hx0, hy0, hx1, hy1)) = get_hud_screen_rect(app) {
+        let pad = 20;
+        if cx >= hx0 - pad && cx <= hx1 + pad && cy >= hy0 - pad && cy <= hy1 + pad {
+            return false;
+        }
+    }
+
+    // Rolujeme pouze pokud kurzor zůstává uvnitř snímaného okna
+    let wx0 = win_meta.x;
+    let wy0 = win_meta.y;
+    let wx1 = win_meta.x + (win_meta.width as i32);
+    let wy1 = win_meta.y + (win_meta.height as i32);
+    cx >= wx0 && cx <= wx1 && cy >= wy0 && cy <= wy1
 }
 
 fn focus_scroll_hud(app: &AppHandle) {
@@ -664,6 +742,7 @@ pub fn run_scrolling_capture_workflow(
         let mut stitcher = StitchAccumulator::from_first_frame(first_rgba, width, height);
         let mut bands_detected = false;
         let mut current_limit_px = CHECKPOINT_HEIGHT_PX;
+        let mut wheel_notches: i32 = INITIAL_WHEEL_NOTCHES;
         let mut total_steps: u32 = 0;
         let mut segment_steps: u32 = 0;
         let mut stall_count: u32 = 0;
@@ -684,16 +763,24 @@ pub fn run_scrolling_capture_workflow(
                 hard_max_px: HARD_MAX_HEIGHT_PX,
                 can_continue: current_limit_px < HARD_MAX_HEIGHT_PX,
                 steps: total_steps,
-                message: Some("Rolování probíhá… Nehýbejte myší (Esc zruší).".to_string()),
+                message: Some(
+                    "Rolování probíhá… Klávesa Esc nebo Dokončit teď ukončí a otevře nabídku."
+                        .to_string(),
+                ),
             },
         );
 
         let mut cancelled = false;
+        let mut mouse_paused = false;
 
         loop {
-            // Kontrola přerušení nebo okamžitého dokončení
+            // Kontrola přerušení nebo ukončení (Esc vždy dokončí a otevře akční okno)
             if is_escape_pressed() {
-                cancelled = true;
+                wait_for_escape_release();
+                stop_notice = Some(format!(
+                    "Rolování ukončeno klávesou Esc ({} kroků).",
+                    total_steps
+                ));
                 break;
             }
             match control.take_command() {
@@ -711,27 +798,88 @@ pub fn run_scrolling_capture_workflow(
                 ScrollCommand::Continue | ScrollCommand::None => {}
             }
 
-            // Odeslání kroku kolečka myši dolů + pauza na překreslení obsahu
-            win_input::send_wheel_down(WHEEL_NOTCHES_PER_STEP, cursor_x, cursor_y);
-            thread::sleep(Duration::from_millis(260));
-
-            if is_escape_pressed() {
-                cancelled = true;
-                break;
-            }
-            match control.take_command() {
-                ScrollCommand::Cancel => {
-                    cancelled = true;
-                    break;
+            // Pokud uživatel pohne myší na HUD nebo mimo okno, necháme myš zcela volnou
+            if !is_cursor_ready_for_scroll(&app, &win_meta) {
+                if !mouse_paused {
+                    mouse_paused = true;
+                    emit_scroll_status(
+                        &app,
+                        &control,
+                        ScrollCaptureStatusPayload {
+                            phase: "paused_mouse".to_string(),
+                            window_title: win_meta.title.clone(),
+                            app_name: win_meta.app_name.clone(),
+                            captured_width: width,
+                            captured_height: stitcher.total_height(),
+                            current_limit_px,
+                            hard_max_px: HARD_MAX_HEIGHT_PX,
+                            can_continue: current_limit_px < HARD_MAX_HEIGHT_PX,
+                            steps: total_steps,
+                            message: Some(
+                                "Rolování pozastaveno — klikněte na Dokončit teď nebo vraťte myš do okna."
+                                    .to_string(),
+                            ),
+                        },
+                    );
                 }
-                ScrollCommand::Finish => {
+                thread::sleep(Duration::from_millis(60));
+                continue;
+            } else if mouse_paused {
+                mouse_paused = false;
+                emit_scroll_status(
+                    &app,
+                    &control,
+                    ScrollCaptureStatusPayload {
+                        phase: "running".to_string(),
+                        window_title: win_meta.title.clone(),
+                        app_name: win_meta.app_name.clone(),
+                        captured_width: width,
+                        captured_height: stitcher.total_height(),
+                        current_limit_px,
+                        hard_max_px: HARD_MAX_HEIGHT_PX,
+                        can_continue: current_limit_px < HARD_MAX_HEIGHT_PX,
+                        steps: total_steps,
+                        message: Some(
+                            "Rolování probíhá… Klávesa Esc nebo Dokončit teď ukončí a otevře nabídku."
+                                .to_string(),
+                        ),
+                    },
+                );
+            }
+
+            // Odeslání kroku kolečka myši na aktuální pozici kurzoru + pauza s rychlým snímáním Esc/příkazů
+            win_input::send_wheel_down(wheel_notches);
+            let mut finished_during_wait = false;
+            for _ in 0..4 {
+                thread::sleep(Duration::from_millis(50));
+                if is_escape_pressed() {
+                    wait_for_escape_release();
                     stop_notice = Some(format!(
-                        "Rolující snímek dokončen ručně ({} kroků).",
+                        "Rolování ukončeno klávesou Esc ({} kroků).",
                         total_steps
                     ));
+                    finished_during_wait = true;
                     break;
                 }
-                ScrollCommand::Continue | ScrollCommand::None => {}
+                match control.take_command() {
+                    ScrollCommand::Cancel => {
+                        cancelled = true;
+                        finished_during_wait = true;
+                        break;
+                    }
+                    ScrollCommand::Finish => {
+                        stop_notice = Some(format!(
+                            "Rolující snímek dokončen ručně ({} kroků).",
+                            total_steps
+                        ));
+                        finished_during_wait = true;
+                        break;
+                    }
+                    ScrollCommand::Continue | ScrollCommand::None => {}
+                }
+            }
+            if finished_during_wait {
+                break;
             }
 
             let Some((next_rgba, next_w, next_h)) =
@@ -781,6 +929,9 @@ pub fn run_scrolling_capture_workflow(
                 }
                 ShiftMatch::NoOverlap => {
                     stall_count += 1;
+                    if wheel_notches > MIN_WHEEL_NOTCHES {
+                        wheel_notches = (wheel_notches / 2).max(MIN_WHEEL_NOTCHES);
+                    }
                     if stall_count >= STALL_FRAMES_TO_FINISH {
                         stop_notice = Some(
                             "Obsah se skokově změnil — snímání bylo bezpečně ukončeno.".to_string(),
@@ -794,6 +945,19 @@ pub fn run_scrolling_capture_workflow(
                     total_steps += 1;
                     segment_steps += 1;
                     stitcher.append_new_rows(next_rgba, dy);
+
+                    // Adaptivní úprava kroku kolečka (např. Adobe Reader / Word posouvají po méně px než prohlížeč)
+                    let content_h = height
+                        .saturating_sub(stitcher.static_top.saturating_add(stitcher.static_bottom))
+                        .max(120);
+                    let target_dy = ((content_h as f32) * 0.40).clamp(160.0, 420.0);
+                    if dy > 0 && (dy as f32) < target_dy * 0.55 && wheel_notches < MAX_WHEEL_NOTCHES {
+                        let scaled = ((wheel_notches as f32) * (target_dy / (dy as f32))).round() as i32;
+                        let upper = (wheel_notches.saturating_mul(3)).min(MAX_WHEEL_NOTCHES);
+                        wheel_notches = scaled.clamp(wheel_notches + 1, upper.max(wheel_notches + 1));
+                    } else if (dy as f32) > (content_h as f32) * 0.65 && wheel_notches > MIN_WHEEL_NOTCHES {
+                        wheel_notches = (wheel_notches / 2).max(MIN_WHEEL_NOTCHES);
+                    }
                 }
             }
 
@@ -842,8 +1006,11 @@ pub fn run_scrolling_capture_workflow(
 
                 match control.wait_for_decision() {
                     ScrollCommand::Continue if can_continue => {
-                        current_limit_px =
-                            current_limit_px.saturating_add(CHECKPOINT_HEIGHT_PX).min(HARD_MAX_HEIGHT_PX);
+                        if hit_height_limit {
+                            current_limit_px = current_limit_px
+                                .saturating_add(CHECKPOINT_HEIGHT_PX)
+                                .min(HARD_MAX_HEIGHT_PX);
+                        }
                         segment_steps = 0;
                         segment_started = Instant::now();
                         emit_scroll_status(
@@ -896,7 +1063,10 @@ pub fn run_scrolling_capture_workflow(
                     hard_max_px: HARD_MAX_HEIGHT_PX,
                     can_continue: current_limit_px < HARD_MAX_HEIGHT_PX,
                     steps: total_steps,
-                    message: Some("Rolování probíhá… Nehýbejte myší (Esc zruší).".to_string()),
+                    message: Some(
+                        "Rolování probíhá… Klávesa Esc nebo Dokončit teď ukončí a otevře nabídku."
+                            .to_string(),
+                    ),
                 },
             );
         }
