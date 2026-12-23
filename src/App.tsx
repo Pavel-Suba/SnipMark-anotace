@@ -12,11 +12,16 @@ import { createStarterPreviewDataUrl } from './services/annotationRenderer';
 import {
   captureSystemScreen,
   getImageDimensions,
+  isTauriDesktop,
   listenForDesktopCaptures,
+  startDesktopCaptureSession,
+  waitWithCountdown,
 } from './services/captureService';
 import AnnotationEditor from './components/AnnotationEditor';
 import DemoSandbox from './components/DemoSandbox';
 import EmbedConfigurator from './components/EmbedConfigurator';
+import DesktopCaptureOverlay from './components/DesktopCaptureOverlay';
+import DesktopCaptureActionPopup from './components/DesktopCaptureActionPopup';
 
 const STORAGE_KEY = 'snipmark_saved_snips_v1';
 
@@ -27,11 +32,21 @@ interface ToastState {
 }
 
 export default function App() {
-  const isEmbedMode = useMemo(() => {
-    if (typeof window === 'undefined') return false;
+  const appMode = useMemo(() => {
+    if (typeof window === 'undefined') return 'standalone';
     const params = new URLSearchParams(window.location.search);
-    return params.get('mode') === 'embed';
+    return params.get('mode') || 'standalone';
   }, []);
+
+  const overlayMonitorId = useMemo(() => {
+    if (typeof window === 'undefined') return 0;
+    const params = new URLSearchParams(window.location.search);
+    const parsed = Number(params.get('monitorId'));
+    return Number.isFinite(parsed) ? parsed : 0;
+  }, []);
+
+  const isEmbedMode = appMode === 'embed';
+  const isDesktopSubWindow = appMode === 'capture-overlay' || appMode === 'capture-action';
 
   const [activeTab, setActiveTab] = useState<AppTab>('editor');
   const [sourceDataUrl, setSourceDataUrl] = useState<string>('');
@@ -88,13 +103,13 @@ export default function App() {
 
   // Inicializace výchozího snímku v samostatném režimu
   useEffect(() => {
-    if (isEmbedMode) return;
+    if (isEmbedMode || isDesktopSubWindow) return;
     const starter = createStarterPreviewDataUrl();
     setSourceDataUrl(starter.dataUrl);
     setImageWidth(starter.width);
     setImageHeight(starter.height);
     setShapes(starter.starterShapes);
-  }, [isEmbedMode]);
+  }, [isEmbedMode, isDesktopSubWindow]);
 
   // Naslouchání na postMessage při spuštění v embed <iframe> režimu
   useEffect(() => {
@@ -220,9 +235,9 @@ export default function App() {
     };
   }, []);
 
-  // Příjem nativních snímků obrazovky z desktopové Tauri verze (Ctrl+Shift+S / tray ikona)
+  // Příjem nativních snímků obrazovky z desktopové Tauri verze po kliknutí na "Editovat"
   useEffect(() => {
-    if (isEmbedMode) return;
+    if (isEmbedMode || isDesktopSubWindow) return;
     return listenForDesktopCaptures((shot) => {
       setSourceDataUrl(shot.dataUrl);
       setImageWidth(shot.width);
@@ -231,12 +246,14 @@ export default function App() {
         hour: '2-digit',
         minute: '2-digit',
       });
-      setSnipTitle(`Snímek obrazovky · ${timeLabel}`);
+      setSnipTitle(
+        shot.title ? `${shot.title} · ${timeLabel}` : `Snímek obrazovky · ${timeLabel}`
+      );
       setShapes([]);
       setActiveTab('editor');
       notify(`Obrazovka zachycena (${shot.width} × ${shot.height} px).`, 'success');
     });
-  }, [isEmbedMode, notify]);
+  }, [isEmbedMode, isDesktopSubWindow, notify]);
 
   const handleSystemCapture = useCallback(async () => {
     if (captureAbortRef.current) {
@@ -249,6 +266,15 @@ export default function App() {
     captureAbortRef.current = controller;
 
     try {
+      if (isTauriDesktop()) {
+        if (captureDelay > 0) {
+          await waitWithCountdown(captureDelay, setCaptureCountdown, controller.signal);
+        }
+        if (controller.signal.aborted) return;
+        await startDesktopCaptureSession(0);
+        return;
+      }
+
       const shot = await captureSystemScreen({
         delaySeconds: captureDelay,
         onCountdownTick: setCaptureCountdown,
@@ -268,6 +294,10 @@ export default function App() {
         const message =
           err instanceof Error && err.name === 'NotAllowedError'
             ? 'Výběr obrazovky byl zrušen.'
+            : isTauriDesktop()
+            ? err instanceof Error
+              ? err.message
+              : 'Nepodařilo se spustit snímání obrazovky.'
             : 'Snímání obrazovky není v tomto kontextu povoleno — vyzkoušejte Ukázkovou aplikaci nebo vložení Ctrl+V.';
         notify(message, 'error');
       }
@@ -371,6 +401,14 @@ export default function App() {
     },
     [hostPageContext.pageTitle, hostPageContext.pageUrl, snipTitle]
   );
+
+  if (appMode === 'capture-overlay') {
+    return <DesktopCaptureOverlay monitorId={overlayMonitorId} />;
+  }
+
+  if (appMode === 'capture-action') {
+    return <DesktopCaptureActionPopup />;
+  }
 
   if (isEmbedMode) {
     return (

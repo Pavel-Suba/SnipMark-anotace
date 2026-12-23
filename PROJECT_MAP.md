@@ -18,12 +18,14 @@ Tento soubor slouží jako přesná mapa architektury aplikace pro rychlé a ús
 - `/src/components/LivePageOverlay.tsx` — Živá průhledná anotační vrstva přímo nad DOMem stránky s přetažitelnou lištou, nástrojem Text (`T`), výřezem oblasti, úpravou velikosti, paprskem se šipkou, `backdrop-filter: blur(...)`, `Ctrl+C` kopírováním, uložením PNG/JPG i otevřením v editoru.
 - `/src/components/DemoSandbox.tsx` — Ukázková webová aplikace (přehled faktur s e-maily a IBANy) pro okamžité vyzkoušení živé vrstvy i zachycení do editoru.
 - `/src/components/EmbedConfigurator.tsx` — Konfigurátor propojovacího tlačítka a režimu spuštění (`live` / `editor` / `both`), generátor `<script>` tagu, bookmarkletu pro cizí weby, vlastního tlačítka, promptu pro vibe-coding a živý test plovoucí lišty i `iframe` + `postMessage`.
+- `/src/components/DesktopCaptureOverlay.tsx` — Celoobrazovkový zamrzlý náhled pro desktopovou Tauri verzi (otevírá se současně na všech připojených monitorech) s přímým výběrem oblasti myší, plovoucí horní lištou (Oblast / Celý monitor / Okno aplikace / přepínač monitorů) a vyhledávatelným seznamem oken.
+- `/src/components/DesktopCaptureActionPopup.tsx` — Kompaktní bezrámečkové akční okno po pořízení desktopového výstřižku s náhledem a třemi tlačítky s ikonami (`Kopírovat`, `Editovat`, `Uložit`) a klávesovými zkratkami (`C`, `E`/`Enter`, `S`, `Esc`).
 - `/src-tauri/tauri.conf.json` — Konfigurace Tauri v2 desktopové aplikace pro Windows (`NSIS` instalátor v režimu `currentUser` do `AppData\Local\Programs\SnipMark`, bez admin práv).
-- `/src-tauri/Cargo.toml` — Rust závislosti pro desktopové jádro (`tauri`, `tauri-plugin-global-shortcut`, `xcap`, `image`, `base64`).
+- `/src-tauri/Cargo.toml` — Rust závislosti pro desktopové jádro (`tauri`, `tauri-plugin-global-shortcut`, `xcap`, `image`, `base64`, `arboard`, `rfd`).
 - `/src-tauri/build.rs` — Build skript Tauri pro vložení manifestu a ikon při kompilaci.
 - `/src-tauri/src/main.rs` — Windows vstupní bod bez konzolového okna (`windows_subsystem = "windows"`).
-- `/src-tauri/src/lib.rs` — Rust backend pro nativní snímání obrazovky mimo okno aplikace (`xcap`), ikonu v systémové liště (tray) a globální klávesovou zkratku `Ctrl+Shift+S`.
-- `/src-tauri/capabilities/default.json` — Tauri v2 oprávnění hlavního okna a globálních zkratek.
+- `/src-tauri/src/lib.rs` — Rust backend pro vícemonitorové zamrzlé snímání (`xcap::Monitor` + `xcap::Window`), ořez oblasti, akční okno (`arboard` schránka / `rfd` uložení na disk / otevření editoru), tray ikonu a globální zkratku `Ctrl+Shift+S`.
+- `/src-tauri/capabilities/default.json` — Tauri v2 oprávnění hlavního okna, všech overlay oken (`capture-*`) a globálních zkratek.
 - `/src-tauri/app-icon.png` — Zdrojová 512×512 PNG ikona aplikace SnipMark pro automatické vygenerování `.ico` a PNG ikon v Tauri.
 - `/.github/workflows/build-windows.yml` — GitHub Actions workflow pro automatické sestavení Windows `.exe` instalátoru (`SnipMark_*_x64-setup.exe`) jako artefaktu i GitHub Release.
 
@@ -43,5 +45,6 @@ Tento soubor slouží jako přesná mapa architektury aplikace pro rychlé a ús
 | Upravit horní navigaci, `postMessage` protokol pro `?mode=embed` nebo ukládání do `localStorage` | `/src/App.tsx` |
 | Upravit globální typografii, barvy nebo pozadí plátna | `/src/index.css`, `/index.html` |
 | Upravit konfiguraci Windows `.exe` instalátoru, název, verzi nebo `currentUser` režim | `/src-tauri/tauri.conf.json`, `/src-tauri/Cargo.toml` |
-| Upravit nativní snímání obrazovky mimo okno, tray ikonu nebo globální zkratku `Ctrl+Shift+S` | `/src-tauri/src/lib.rs`, `/src/services/captureService.ts` |
+| Upravit vícemonitorové zamrzlé snímání, výběr oblasti/monitoru/okna, tray ikonu nebo `Ctrl+Shift+S` | `/src-tauri/src/lib.rs`, `/src/components/DesktopCaptureOverlay.tsx`, `/src/services/captureService.ts` |
+| Upravit malé po-snímkové okno (`Kopírovat`, `Editovat`, `Uložit`), schránku nebo dialog uložení | `/src/components/DesktopCaptureActionPopup.tsx`, `/src-tauri/src/lib.rs` |
 | Upravit automatické sestavení `.exe` instalátoru na GitHubu | `/.github/workflows/build-windows.yml` |

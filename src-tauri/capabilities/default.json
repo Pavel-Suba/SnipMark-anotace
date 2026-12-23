@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Výchozí oprávnění hlavního okna SnipMark",
-  "windows": ["main"],
+  "description": "Výchozí oprávnění hlavního okna, overlay oken přes všechny monitory a rychlého akčního okna SnipMark",
+  "windows": ["main", "capture-*"],
   "permissions": [
     "core:default",
     "global-shortcut:allow-register",

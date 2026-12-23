@@ -92,11 +92,58 @@ export function waitWithCountdown(
   });
 }
 
+export type DesktopCaptureMode = 'region' | 'monitor' | 'window';
+
+export interface DesktopMonitorInfo {
+  id: number;
+  index: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isPrimary: boolean;
+}
+
+export interface DesktopWindowInfo {
+  id: number;
+  title: string;
+  appName: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  monitorId: number | null;
+}
+
+export interface DesktopOverlayInitData {
+  monitor: DesktopMonitorInfo;
+  backdropDataUrl: string;
+  monitors: DesktopMonitorInfo[];
+  windows: DesktopWindowInfo[];
+  initialMode: string;
+}
+
+export interface DesktopQuickActionSummary {
+  previewDataUrl: string;
+  width: number;
+  height: number;
+  title: string;
+}
+
+export interface DesktopRegionRatio {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 interface TauriCapturePayload {
   dataUrl: string;
   width: number;
   height: number;
   monitorName?: string;
+  title?: string;
 }
 
 interface TauriGlobalApi {
@@ -117,6 +164,14 @@ function getTauriApi(): TauriGlobalApi | null {
   return api?.core?.invoke ? api : null;
 }
 
+async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const api = getTauriApi();
+  if (!api?.core?.invoke) {
+    throw new Error('Desktopové Tauri rozhraní není dostupné.');
+  }
+  return api.core.invoke<T>(cmd, args);
+}
+
 /**
  * Vrací true, pokud aplikace běží v desktopovém Tauri (.exe) kontejneru.
  */
@@ -124,12 +179,7 @@ export function isTauriDesktop(): boolean {
   return getTauriApi() !== null;
 }
 
-/**
- * Přihlásí se k odběru snímků spuštěných globální zkratkou (Ctrl+Shift+S) nebo z tray ikony v Tauri.
- */
-export function listenForDesktopCaptures(
-  onCapture: (shot: { dataUrl: string; width: number; height: number; monitorName?: string }) => void
-): () => void {
+export function listenDesktopEvent<T>(eventName: string, onPayload: (payload: T) => void): () => void {
   const api = getTauriApi();
   if (!api?.event?.listen) {
     return () => {};
@@ -139,9 +189,9 @@ export function listenForDesktopCaptures(
   let cancelled = false;
 
   api.event
-    .listen<TauriCapturePayload>('snipmark://capture-ready', (event) => {
-      if (event?.payload?.dataUrl) {
-        onCapture(event.payload);
+    .listen<T>(eventName, (event) => {
+      if (event && event.payload !== undefined) {
+        onPayload(event.payload);
       }
     })
     .then((unlisten) => {
@@ -162,9 +212,72 @@ export function listenForDesktopCaptures(
 }
 
 /**
- * Zachytí obrazovku / okno / záložku.
- * - V desktopové verzi (Tauri .exe) skryje okno SnipMark a nativně sejme celou obrazovku mimo aplikaci bez dialogu prohlížeče.
- * - V prohlížeči použije getDisplayMedia ve vyšším rozlišení.
+ * Přihlásí se k odběru finálních snímků poslaných do editoru po kliknutí na "Editovat" v akčním okně.
+ */
+export function listenForDesktopCaptures(
+  onCapture: (shot: {
+    dataUrl: string;
+    width: number;
+    height: number;
+    monitorName?: string;
+    title?: string;
+  }) => void
+): () => void {
+  return listenDesktopEvent<TauriCapturePayload>('snipmark://capture-ready', (payload) => {
+    if (payload?.dataUrl) {
+      onCapture(payload);
+    }
+  });
+}
+
+export async function startDesktopCaptureSession(delayMs = 0): Promise<void> {
+  await invokeTauri<void>('start_capture_session', { delayMs });
+}
+
+export async function getOverlayInitData(monitorId: number): Promise<DesktopOverlayInitData> {
+  return invokeTauri<DesktopOverlayInitData>('get_overlay_init_data', { monitorId });
+}
+
+export async function setDesktopOverlayMode(mode: DesktopCaptureMode): Promise<void> {
+  await invokeTauri<void>('set_overlay_mode', { mode });
+}
+
+export async function focusDesktopOverlayMonitor(monitorId: number): Promise<void> {
+  await invokeTauri<void>('focus_overlay_monitor', { monitorId });
+}
+
+export async function cancelDesktopCaptureSession(): Promise<void> {
+  await invokeTauri<void>('cancel_capture_session');
+}
+
+export async function commitDesktopRegionCapture(
+  monitorId: number,
+  region: DesktopRegionRatio
+): Promise<void> {
+  await invokeTauri<void>('commit_region_capture', { monitorId, region });
+}
+
+export async function commitDesktopMonitorCapture(monitorId: number): Promise<void> {
+  await invokeTauri<void>('commit_monitor_capture', { monitorId });
+}
+
+export async function commitDesktopWindowCapture(windowId: number): Promise<void> {
+  await invokeTauri<void>('commit_window_capture', { windowId });
+}
+
+export async function getPendingCaptureSummary(): Promise<DesktopQuickActionSummary> {
+  return invokeTauri<DesktopQuickActionSummary>('get_pending_capture_summary');
+}
+
+export async function completeDesktopCaptureAction(
+  action: 'copy' | 'edit' | 'save' | 'dismiss'
+): Promise<void> {
+  await invokeTauri<void>('complete_capture_action', { action });
+}
+
+/**
+ * Zachytí obrazovku / okno / záložku přes prohlížečové API getDisplayMedia ve vyšším rozlišení.
+ * (Desktopová Tauri verze používá startDesktopCaptureSession s interaktivním overlayem přes všechny monitory.)
  */
 export async function captureSystemScreen(
   options?: CaptureCountdownOptions
@@ -173,26 +286,6 @@ export async function captureSystemScreen(
   width: number;
   height: number;
 }> {
-  const tauriApi = getTauriApi();
-  if (tauriApi?.core?.invoke) {
-    const delaySeconds = Math.max(0, Math.round(options?.delaySeconds ?? 0));
-    if (delaySeconds > 0) {
-      await waitWithCountdown(delaySeconds, options?.onCountdownTick, options?.signal);
-    }
-    if (options?.signal?.aborted) {
-      throw createCaptureAbortError();
-    }
-    const shot = await tauriApi.core.invoke<TauriCapturePayload>('capture_primary_screen', {
-      hideWindow: true,
-      delayMs: 0,
-    });
-    return {
-      dataUrl: shot.dataUrl,
-      width: shot.width,
-      height: shot.height,
-    };
-  }
-
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     throw new Error('Tento prohlížeč nepodporuje nativní snímání obrazovky.');
   }

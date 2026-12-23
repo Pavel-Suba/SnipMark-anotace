@@ -1,16 +1,23 @@
+use arboard::{Clipboard, ImageData};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
-use serde::Serialize;
+use rfd::FileDialog;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fs;
+use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{MenuBuilder, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
+    WebviewWindowBuilder,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-use xcap::Monitor;
+use xcap::{Monitor, Window};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,163 +26,847 @@ pub struct CaptureResult {
     pub width: u32,
     pub height: u32,
     pub monitor_name: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorInfo {
     pub id: u32,
+    pub index: usize,
     pub name: String,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub is_primary: bool,
 }
 
-fn capture_monitor_internal(target_id: Option<u32>) -> Result<CaptureResult, String> {
-    let monitors = Monitor::all().map_err(|e| format!("Nepodařilo se načíst monitory: {e}"))?;
-    if monitors.is_empty() {
-        return Err("Nebyl nalezen žádný monitor.".to_string());
-    }
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: String,
+    pub app_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub monitor_id: Option<u32>,
+}
 
-    let monitor = match target_id {
-        Some(id) => monitors
-            .into_iter()
-            .find(|m| m.id().map(|mid| mid == id).unwrap_or(false))
-            .ok_or_else(|| format!("Monitor s ID {id} nebyl nalezen."))?,
-        None => {
-            let mut fallback = None;
-            let mut primary = None;
-            for m in monitors {
-                if m.is_primary().unwrap_or(false) {
-                    primary = Some(m);
-                    break;
-                }
-                if fallback.is_none() {
-                    fallback = Some(m);
-                }
-            }
-            primary
-                .or(fallback)
-                .ok_or_else(|| "Nebyl nalezen primární monitor.".to_string())?
-        }
-    };
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayInitData {
+    pub monitor: MonitorInfo,
+    pub backdrop_data_url: String,
+    pub monitors: Vec<MonitorInfo>,
+    pub windows: Vec<WindowInfo>,
+    pub initial_mode: String,
+}
 
-    let monitor_name = monitor
-        .name()
-        .unwrap_or_else(|_| "Obrazovka".to_string());
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickActionSummary {
+    pub preview_data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub title: String,
+}
 
-    let rgba = monitor
-        .capture_image()
-        .map_err(|e| format!("Snímání obrazovky selhalo: {e}"))?;
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionRatio {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
 
-    let width = rgba.width();
-    let height = rgba.height();
+struct StoredMonitor {
+    info: MonitorInfo,
+    rgba: Vec<u8>,
+    backdrop_data_url: String,
+}
 
+struct CaptureSession {
+    monitors: Vec<StoredMonitor>,
+    windows: Vec<WindowInfo>,
+    main_was_visible: bool,
+    active_mode: String,
+}
+
+struct PendingCapture {
+    rgba: Vec<u8>,
+    png_bytes: Vec<u8>,
+    preview_data_url: String,
+    width: u32,
+    height: u32,
+    title: String,
+    source_monitor_name: String,
+    main_was_visible: bool,
+}
+
+#[derive(Default)]
+pub struct AppCaptureState {
+    session: Mutex<Option<CaptureSession>>,
+    pending_capture: Mutex<Option<PendingCapture>>,
+}
+
+fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut png_bytes: Vec<u8> = Vec::with_capacity((width * height) as usize);
     let encoder = PngEncoder::new(&mut png_bytes);
     encoder
-        .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| format!("Kódování PNG selhalo: {e}"))?;
-
-    let encoded = STANDARD.encode(&png_bytes);
-    Ok(CaptureResult {
-        data_url: format!("data:image/png;base64,{encoded}"),
-        width,
-        height,
-        monitor_name,
-    })
+    Ok(png_bytes)
 }
 
-fn run_capture_with_window_toggle(
+fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut jpg_bytes: Vec<u8> = Vec::with_capacity((width * height / 3) as usize);
+    let encoder = JpegEncoder::new_with_quality(&mut jpg_bytes, quality);
+    encoder
+        .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("Kódování JPEG selhalo: {e}"))?;
+    Ok(jpg_bytes)
+}
+
+fn crop_rgba_buffer(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> (Vec<u8>, u32, u32) {
+    let x0 = crop_x.min(src_w.saturating_sub(1));
+    let y0 = crop_y.min(src_h.saturating_sub(1));
+    let w = crop_w.max(1).min(src_w.saturating_sub(x0));
+    let h = crop_h.max(1).min(src_h.saturating_sub(y0));
+
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    let stride = (src_w as usize) * 4;
+    let row_bytes = (w as usize) * 4;
+    let x_offset = (x0 as usize) * 4;
+
+    for row in 0..(h as usize) {
+        let start = ((y0 as usize) + row) * stride + x_offset;
+        let end = start + row_bytes;
+        if end <= rgba.len() {
+            out.extend_from_slice(&rgba[start..end]);
+        }
+    }
+    (out, w, h)
+}
+
+fn is_ignorable_system_window(title: &str, app_name: &str) -> bool {
+    let t = title.trim();
+    let a = app_name.trim().to_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    if a.contains("snipmark") || t.eq_ignore_ascii_case("SnipMark") {
+        return true;
+    }
+    let blocked_titles = [
+        "Program Manager",
+        "Default IME",
+        "MSCTFIME UI",
+        "Windows Input Experience",
+        "Task Switching",
+        "Microsoft Text Input Application",
+        "Search",
+        "Start",
+    ];
+    blocked_titles.iter().any(|b| t.eq_ignore_ascii_case(b))
+}
+
+fn find_monitor_for_rect(
+    monitors: &[MonitorInfo],
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<u32> {
+    let cx = x + (width as i32) / 2;
+    let cy = y + (height as i32) / 2;
+    for m in monitors {
+        if cx >= m.x && cx < m.x + (m.width as i32) && cy >= m.y && cy < m.y + (m.height as i32) {
+            return Some(m.id);
+        }
+    }
+    monitors.first().map(|m| m.id)
+}
+
+fn close_all_capture_overlays(app: &AppHandle) {
+    let windows = app.webview_windows();
+    for (label, win) in windows {
+        if label.starts_with("capture-overlay-") {
+            let _ = win.hide();
+            let _ = win.close();
+        }
+    }
+}
+
+fn close_quick_action_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("capture-action") {
+        let _ = win.hide();
+        let _ = win.close();
+    }
+}
+
+fn restore_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn open_quick_action_popup(
     app: &AppHandle,
-    target_id: Option<u32>,
-    hide_window: bool,
-    delay_ms: u64,
-) -> Result<CaptureResult, String> {
+    target_monitor: Option<&MonitorInfo>,
+) -> Result<(), String> {
+    close_quick_action_window(app);
+
+    let popup_w: u32 = 432;
+    let popup_h: u32 = 176;
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        "capture-action",
+        WebviewUrl::App("index.html?mode=capture-action".into()),
+    )
+    .title("SnipMark — Akce výstřižku")
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .visible(false)
+    .inner_size(popup_w as f64, popup_h as f64)
+    .build()
+    .map_err(|e| format!("Nepodařilo se otevřít akční okno: {e}"))?;
+
+    if let Some(m) = target_monitor {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let phys_w = ((popup_w as f64) * scale).round() as i32;
+        let phys_h = ((popup_h as f64) * scale).round() as i32;
+        let px = m.x + ((m.width as i32) - phys_w) / 2;
+        let py = m.y + ((m.height as i32) - phys_h) / 2;
+        let _ = win.set_position(PhysicalPosition::new(px, py));
+    } else {
+        let _ = win.center();
+    }
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+fn finalize_and_show_action_popup(
+    app: &AppHandle,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    title: String,
+    source_monitor_name: String,
+    target_monitor: Option<MonitorInfo>,
+    main_was_visible: bool,
+) -> Result<(), String> {
+    let png_bytes = encode_rgba_to_png(&rgba, width, height)?;
+    let preview_data_url = format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes));
+
+    {
+        let state = app.state::<AppCaptureState>();
+        if let Ok(mut pending) = state.pending_capture.lock() {
+            *pending = Some(PendingCapture {
+                rgba,
+                png_bytes,
+                preview_data_url,
+                width,
+                height,
+                title,
+                source_monitor_name,
+                main_was_visible,
+            });
+        }
+        // Uvolníme paměť všech zamrzlých monitorů okamžitě po výběru
+        if let Ok(mut session) = state.session.lock() {
+            *session = None;
+        }
+    }
+
+    close_all_capture_overlays(app);
+    open_quick_action_popup(app, target_monitor.as_ref())
+}
+
+fn start_capture_session_internal(app: &AppHandle, delay_ms: u64) -> Result<(), String> {
+    close_all_capture_overlays(app);
+    close_quick_action_window(app);
+
     let main_window = app.get_webview_window("main");
-    let was_visible = main_window
+    let main_was_visible = main_window
         .as_ref()
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
 
-    if hide_window {
-        if let Some(ref w) = main_window {
-            let _ = w.hide();
-        }
-        // Krátká pauza, aby Windows stihl překreslit pozadí pod oknem SnipMark
-        thread::sleep(Duration::from_millis(240));
-    }
-
-    if delay_ms > 0 {
-        thread::sleep(Duration::from_millis(delay_ms));
-    }
-
-    let result = capture_monitor_internal(target_id);
-
     if let Some(ref w) = main_window {
-        if hide_window || !was_visible {
-            let _ = w.unminimize();
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
+        let _ = w.hide();
     }
 
-    result
-}
+    // Pauza na čisté překreslení plochy pod oknem SnipMark + volitelné zpoždění
+    thread::sleep(Duration::from_millis(240 + delay_ms));
 
-#[tauri::command]
-async fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
-    let monitors = Monitor::all().map_err(|e| format!("Nepodařilo se načíst monitory: {e}"))?;
-    let mut items = Vec::with_capacity(monitors.len());
-    for (idx, m) in monitors.into_iter().enumerate() {
-        items.push(MonitorInfo {
-            id: m.id().unwrap_or(idx as u32),
-            name: m
-                .name()
-                .unwrap_or_else(|_| format!("Monitor {}", idx + 1)),
-            width: m.width().unwrap_or(0),
-            height: m.height().unwrap_or(0),
-            is_primary: m.is_primary().unwrap_or(false),
+    let raw_monitors =
+        Monitor::all().map_err(|e| format!("Nepodařilo se načíst připojené monitory: {e}"))?;
+    if raw_monitors.is_empty() {
+        if main_was_visible {
+            restore_main_window(app);
+        }
+        return Err("Nebyl nalezen žádný aktivní monitor.".to_string());
+    }
+
+    let mut stored_monitors: Vec<StoredMonitor> = Vec::with_capacity(raw_monitors.len());
+    let mut monitor_infos: Vec<MonitorInfo> = Vec::with_capacity(raw_monitors.len());
+
+    for (idx, m) in raw_monitors.into_iter().enumerate() {
+        let id = m.id().unwrap_or(idx as u32);
+        let x = m.x().unwrap_or(0);
+        let y = m.y().unwrap_or(0);
+        let is_primary = m.is_primary().unwrap_or(idx == 0);
+        let raw_name = m.name().unwrap_or_else(|_| format!("Monitor {}", idx + 1));
+
+        let rgba_img = match m.capture_image() {
+            Ok(img) => img,
+            Err(_) => continue,
+        };
+        let width = rgba_img.width();
+        let height = rgba_img.height();
+        let rgba_raw = rgba_img.into_raw();
+
+        // JPEG pro okamžité vykreslení celoobrazovkového pozadí přes 1–3 monitory; bezztrátové RGBA držíme v paměti
+        let backdrop_data_url = match encode_rgba_to_jpeg(&rgba_raw, width, height, 90) {
+            Ok(jpg) => format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpg)),
+            Err(_) => {
+                let png = encode_rgba_to_png(&rgba_raw, width, height)?;
+                format!("data:image/png;base64,{}", STANDARD.encode(&png))
+            }
+        };
+
+        let info = MonitorInfo {
+            id,
+            index: idx + 1,
+            name: if raw_name.trim().is_empty() {
+                format!("Monitor {}", idx + 1)
+            } else {
+                raw_name
+            },
+            x,
+            y,
+            width,
+            height,
+            is_primary,
+        };
+
+        monitor_infos.push(info.clone());
+        stored_monitors.push(StoredMonitor {
+            info,
+            rgba: rgba_raw,
+            backdrop_data_url,
         });
     }
-    Ok(items)
+
+    if stored_monitors.is_empty() {
+        if main_was_visible {
+            restore_main_window(app);
+        }
+        return Err("Nepodařilo se zachytit obraz žádného monitoru.".to_string());
+    }
+
+    // Získání seznamu všech otevřených (neminimalizovaných) oken aplikací
+    let mut window_infos: Vec<WindowInfo> = Vec::new();
+    if let Ok(all_windows) = Window::all() {
+        for w in all_windows {
+            if w.is_minimized().unwrap_or(true) {
+                continue;
+            }
+            let width = w.width().unwrap_or(0);
+            let height = w.height().unwrap_or(0);
+            if width < 80 || height < 60 {
+                continue;
+            }
+            let title = w.title().unwrap_or_default();
+            let app_name = w.app_name().unwrap_or_default();
+            if is_ignorable_system_window(&title, &app_name) {
+                continue;
+            }
+            let x = w.x().unwrap_or(0);
+            let y = w.y().unwrap_or(0);
+            let id = w.id().unwrap_or(0);
+            let monitor_id = find_monitor_for_rect(&monitor_infos, x, y, width, height);
+
+            window_infos.push(WindowInfo {
+                id,
+                title,
+                app_name: if app_name.trim().is_empty() {
+                    "Aplikace".to_string()
+                } else {
+                    app_name
+                },
+                x,
+                y,
+                width,
+                height,
+                monitor_id,
+            });
+        }
+    }
+
+    let infos_for_spawn = monitor_infos.clone();
+    {
+        let state = app.state::<AppCaptureState>();
+        if let Ok(mut session) = state.session.lock() {
+            *session = Some(CaptureSession {
+                monitors: stored_monitors,
+                windows: window_infos,
+                main_was_visible,
+                active_mode: "region".to_string(),
+            });
+        }
+    }
+
+    // Otevřeme bezrámečkové zamrzlé overlay okno současně na KAŽDÉM připojeném monitoru
+    let mut primary_win = None;
+    for m in &infos_for_spawn {
+        let label = format!("capture-overlay-{}", m.id);
+        let url = format!("index.html?mode=capture-overlay&monitorId={}", m.id);
+        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
+            .title("SnipMark Overlay")
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .visible(false);
+
+        if let Ok(win) = builder.build() {
+            // Nejprve fyzická pozice, pak fyzická velikost (řeší rozdílné DPI mezi monitory na Windows)
+            let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
+            let _ = win.set_size(PhysicalSize::new(m.width, m.height));
+            let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
+            let _ = win.show();
+            if m.is_primary || primary_win.is_none() {
+                primary_win = Some(win);
+            }
+        }
+    }
+
+    if let Some(win) = primary_win {
+        let _ = win.set_focus();
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
-async fn capture_primary_screen(
-    app: AppHandle,
-    hide_window: Option<bool>,
-    delay_ms: Option<u64>,
-) -> Result<CaptureResult, String> {
-    let hide = hide_window.unwrap_or(true);
+async fn start_capture_session(app: AppHandle, delay_ms: Option<u64>) -> Result<(), String> {
     let delay = delay_ms.unwrap_or(0);
-    tauri::async_runtime::spawn_blocking(move || {
-        run_capture_with_window_toggle(&app, None, hide, delay)
-    })
-    .await
-    .map_err(|e| format!("Chyba vlákna snímání: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || start_capture_session_internal(&app, delay))
+        .await
+        .map_err(|e| format!("Chyba vlákna snímání: {e}"))?
 }
 
 #[tauri::command]
-async fn capture_monitor(
+async fn get_overlay_init_data(
+    state: State<'_, AppCaptureState>,
+    monitor_id: u32,
+) -> Result<OverlayInitData, String> {
+    let guard = state
+        .session
+        .lock()
+        .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "Relace snímání není aktivní.".to_string())?;
+
+    let target = session
+        .monitors
+        .iter()
+        .find(|m| m.info.id == monitor_id)
+        .or_else(|| session.monitors.first())
+        .ok_or_else(|| "Monitor nebyl v relaci nalezen.".to_string())?;
+
+    let monitors: Vec<MonitorInfo> = session.monitors.iter().map(|m| m.info.clone()).collect();
+
+    Ok(OverlayInitData {
+        monitor: target.info.clone(),
+        backdrop_data_url: target.backdrop_data_url.clone(),
+        monitors,
+        windows: session.windows.clone(),
+        initial_mode: session.active_mode.clone(),
+    })
+}
+
+#[tauri::command]
+async fn set_overlay_mode(
+    app: AppHandle,
+    state: State<'_, AppCaptureState>,
+    mode: String,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.session.lock() {
+        if let Some(ref mut session) = *guard {
+            session.active_mode = mode.clone();
+        }
+    }
+    let _ = app.emit("snipmark://overlay-mode", mode);
+    Ok(())
+}
+
+#[tauri::command]
+async fn focus_overlay_monitor(app: AppHandle, monitor_id: u32) -> Result<(), String> {
+    let label = format!("capture-overlay-{monitor_id}");
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_focus();
+    }
+    let _ = app.emit("snipmark://overlay-active-monitor", monitor_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn cancel_capture_session(app: AppHandle) -> Result<(), String> {
+    let main_was_visible = {
+        let state = app.state::<AppCaptureState>();
+        let mut guard = state
+            .session
+            .lock()
+            .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+        let was_visible = guard.as_ref().map(|s| s.main_was_visible).unwrap_or(false);
+        *guard = None;
+        was_visible
+    };
+
+    close_all_capture_overlays(&app);
+    if main_was_visible {
+        restore_main_window(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn commit_region_capture(
     app: AppHandle,
     monitor_id: u32,
-    hide_window: Option<bool>,
-    delay_ms: Option<u64>,
-) -> Result<CaptureResult, String> {
-    let hide = hide_window.unwrap_or(true);
-    let delay = delay_ms.unwrap_or(0);
+    region: RegionRatio,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        run_capture_with_window_toggle(&app, Some(monitor_id), hide, delay)
+        let (rgba, width, height, monitor_info, main_was_visible) = {
+            let state = app.state::<AppCaptureState>();
+            let guard = state
+                .session
+                .lock()
+                .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| "Relace snímání již byla ukončena.".to_string())?;
+            let mon = session
+                .monitors
+                .iter()
+                .find(|m| m.info.id == monitor_id)
+                .ok_or_else(|| "Vybraný monitor nebyl nalezen.".to_string())?;
+
+            let rx = region.x.clamp(0.0, 1.0);
+            let ry = region.y.clamp(0.0, 1.0);
+            let rw = region.width.clamp(0.0, 1.0 - rx);
+            let rh = region.height.clamp(0.0, 1.0 - ry);
+
+            let crop_x = (rx * (mon.info.width as f64)).round() as u32;
+            let crop_y = (ry * (mon.info.height as f64)).round() as u32;
+            let crop_w = ((rw * (mon.info.width as f64)).round() as u32).max(2);
+            let crop_h = ((rh * (mon.info.height as f64)).round() as u32).max(2);
+
+            let (cropped, cw, ch) = crop_rgba_buffer(
+                &mon.rgba,
+                mon.info.width,
+                mon.info.height,
+                crop_x,
+                crop_y,
+                crop_w,
+                crop_h,
+            );
+            (cropped, cw, ch, mon.info.clone(), session.main_was_visible)
+        };
+
+        let title = format!("Výřez oblasti · Monitor {}", monitor_info.index);
+        finalize_and_show_action_popup(
+            &app,
+            rgba,
+            width,
+            height,
+            title,
+            monitor_info.name.clone(),
+            Some(monitor_info),
+            main_was_visible,
+        )
     })
     .await
-    .map_err(|e| format!("Chyba vlákna snímání: {e}"))?
+    .map_err(|e| format!("Chyba vlákna ořezu: {e}"))?
 }
 
-fn trigger_background_capture(app: AppHandle) {
+#[tauri::command]
+async fn commit_monitor_capture(app: AppHandle, monitor_id: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (rgba, width, height, monitor_info, main_was_visible) = {
+            let state = app.state::<AppCaptureState>();
+            let guard = state
+                .session
+                .lock()
+                .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| "Relace snímání již byla ukončena.".to_string())?;
+            let mon = session
+                .monitors
+                .iter()
+                .find(|m| m.info.id == monitor_id)
+                .ok_or_else(|| "Vybraný monitor nebyl nalezen.".to_string())?;
+
+            (
+                mon.rgba.clone(),
+                mon.info.width,
+                mon.info.height,
+                mon.info.clone(),
+                session.main_was_visible,
+            )
+        };
+
+        let title = format!("Monitor {} ({}×{})", monitor_info.index, width, height);
+        finalize_and_show_action_popup(
+            &app,
+            rgba,
+            width,
+            height,
+            title,
+            monitor_info.name.clone(),
+            Some(monitor_info),
+            main_was_visible,
+        )
+    })
+    .await
+    .map_err(|e| format!("Chyba zachycení monitoru: {e}"))?
+}
+
+#[tauri::command]
+async fn commit_window_capture(app: AppHandle, window_id: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Získáme metadata okna i fallback výřez z uloženého monitoru
+        let (win_meta, fallback_crop, target_monitor, main_was_visible) = {
+            let state = app.state::<AppCaptureState>();
+            let guard = state
+                .session
+                .lock()
+                .map_err(|_| "Nepodařilo se uzamknout relaci snímání.".to_string())?;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| "Relace snímání již byla ukončena.".to_string())?;
+
+            let win_info = session
+                .windows
+                .iter()
+                .find(|w| w.id == window_id)
+                .cloned()
+                .ok_or_else(|| "Vybrané okno nebylo nalezeno.".to_string())?;
+
+            let mon = win_info
+                .monitor_id
+                .and_then(|mid| session.monitors.iter().find(|m| m.info.id == mid))
+                .or_else(|| session.monitors.first());
+
+            let fallback = mon.map(|m| {
+                let rel_x = (win_info.x - m.info.x).max(0) as u32;
+                let rel_y = (win_info.y - m.info.y).max(0) as u32;
+                crop_rgba_buffer(
+                    &m.rgba,
+                    m.info.width,
+                    m.info.height,
+                    rel_x,
+                    rel_y,
+                    win_info.width,
+                    win_info.height,
+                )
+            });
+
+            (
+                win_info,
+                fallback,
+                mon.map(|m| m.info.clone()),
+                session.main_was_visible,
+            )
+        };
+
+        // Nejprve zkusíme nativní pixel-perfect zachycení konkrétního okna přes xcap::Window
+        let direct_capture = Window::all()
+            .ok()
+            .and_then(|list| list.into_iter().find(|w| w.id().ok() == Some(window_id)))
+            .and_then(|w| w.capture_image().ok())
+            .filter(|img| img.width() >= 16 && img.height() >= 16);
+
+        let (rgba, width, height) = if let Some(img) = direct_capture {
+            let w = img.width();
+            let h = img.height();
+            (img.into_raw(), w, h)
+        } else if let Some(fb) = fallback_crop {
+            fb
+        } else {
+            return Err("Vybrané okno se nepodařilo zachytit.".to_string());
+        };
+
+        let short_title = if win_meta.title.chars().count() > 36 {
+            let trimmed: String = win_meta.title.chars().take(36).collect();
+            format!("{}…", trimmed)
+        } else {
+            win_meta.title.clone()
+        };
+        let title = format!("{} · {}", win_meta.app_name, short_title);
+
+        finalize_and_show_action_popup(
+            &app,
+            rgba,
+            width,
+            height,
+            title,
+            win_meta.app_name,
+            target_monitor,
+            main_was_visible,
+        )
+    })
+    .await
+    .map_err(|e| format!("Chyba zachycení okna: {e}"))?
+}
+
+#[tauri::command]
+async fn get_pending_capture_summary(
+    state: State<'_, AppCaptureState>,
+) -> Result<QuickActionSummary, String> {
+    let guard = state
+        .pending_capture
+        .lock()
+        .map_err(|_| "Nepodařilo se načíst náhled výstřižku.".to_string())?;
+    let pending = guard
+        .as_ref()
+        .ok_or_else(|| "Žádný čekající výstřižek není k dispozici.".to_string())?;
+
+    Ok(QuickActionSummary {
+        preview_data_url: pending.preview_data_url.clone(),
+        width: pending.width,
+        height: pending.height,
+        title: pending.title.clone(),
+    })
+}
+
+#[tauri::command]
+async fn complete_capture_action(app: AppHandle, action: String) -> Result<(), String> {
+    close_quick_action_window(&app);
+
+    let pending = {
+        let state = app.state::<AppCaptureState>();
+        let mut guard = state
+            .pending_capture
+            .lock()
+            .map_err(|_| "Nepodařilo se načíst výstřižek.".to_string())?;
+        guard.take()
+    };
+
+    let Some(capture) = pending else {
+        return Ok(());
+    };
+
+    match action.as_str() {
+        "copy" => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut clipboard = Clipboard::new()
+                    .map_err(|e| format!("Nepodařilo se otevřít schránku Windows: {e}"))?;
+                let img = ImageData {
+                    width: capture.width as usize,
+                    height: capture.height as usize,
+                    bytes: Cow::Owned(capture.rgba),
+                };
+                clipboard
+                    .set_image(img)
+                    .map_err(|e| format!("Kopírování do schránky selhalo: {e}"))?;
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| format!("Chyba vlákna schránky: {e}"))??;
+        }
+        "edit" => {
+            let payload = CaptureResult {
+                data_url: capture.preview_data_url,
+                width: capture.width,
+                height: capture.height,
+                monitor_name: capture.source_monitor_name,
+                title: capture.title,
+            };
+            restore_main_window(&app);
+            let _ = app.emit("snipmark://capture-ready", payload);
+        }
+        "save" => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let default_name = format!("snipmark-{ts}.png");
+
+                let path = FileDialog::new()
+                    .set_title("Uložit výstřižek SnipMark")
+                    .set_file_name(&default_name)
+                    .add_filter("PNG obrázek", &["png"])
+                    .add_filter("JPEG obrázek", &["jpg", "jpeg"])
+                    .save_file();
+
+                if let Some(target_path) = path {
+                    let is_jpg = target_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|ext| {
+                            ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+                        })
+                        .unwrap_or(false);
+
+                    let bytes = if is_jpg {
+                        encode_rgba_to_jpeg(&capture.rgba, capture.width, capture.height, 92)?
+                    } else {
+                        capture.png_bytes
+                    };
+
+                    fs::write(&target_path, bytes)
+                        .map_err(|e| format!("Nepodařilo se uložit soubor na disk: {e}"))?;
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| format!("Chyba ukládání souboru: {e}"))??;
+        }
+        _ => {
+            if capture.main_was_visible {
+                restore_main_window(&app);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn trigger_background_capture_session(app: AppHandle) {
     thread::spawn(move || {
-        if let Ok(shot) = run_capture_with_window_toggle(&app, None, true, 0) {
-            let _ = app.emit("snipmark://capture-ready", shot);
+        if let Err(err) = start_capture_session_internal(&app, 0) {
+            eprintln!("Spuštění relace snímání selhalo: {err}");
         }
     });
 }
@@ -183,18 +874,25 @@ fn trigger_background_capture(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(AppCaptureState::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
-            list_monitors,
-            capture_primary_screen,
-            capture_monitor
+            start_capture_session,
+            get_overlay_init_data,
+            set_overlay_mode,
+            focus_overlay_monitor,
+            cancel_capture_session,
+            commit_region_capture,
+            commit_monitor_capture,
+            commit_window_capture,
+            get_pending_capture_summary,
+            complete_capture_action
         ])
         .setup(|app| {
-            // 1. Ikona v systémové liště (tray) pro rychlé snímání i minimalizovanou práci
             let capture_item = MenuItem::with_id(
                 app,
                 "capture",
-                "Nový snímek obrazovky (Ctrl+Shift+S)",
+                "Nový výstřižek (Ctrl+Shift+S)",
                 true,
                 None::<&str>,
             )?;
@@ -210,17 +908,11 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("SnipMark — Ctrl+Shift+S pro snímek")
+                .tooltip("SnipMark — Ctrl+Shift+S pro výstřižek")
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
-                    "capture" => trigger_background_capture(app_handle.clone()),
-                    "show" => {
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
+                    "capture" => trigger_background_capture_session(app_handle.clone()),
+                    "show" => restore_main_window(app_handle),
                     "quit" => app_handle.exit(0),
                     _ => {}
                 });
@@ -231,13 +923,12 @@ pub fn run() {
 
             let _tray = tray_builder.build(app)?;
 
-            // 2. Globální klávesová zkratka Ctrl+Shift+S (funguje nad libovolnou aplikací ve Windows)
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS);
             if let Err(err) =
                 app.global_shortcut()
                     .on_shortcut(shortcut, |app_handle, _shortcut, event| {
                         if event.state() == ShortcutState::Pressed {
-                            trigger_background_capture(app_handle.clone());
+                            trigger_background_capture_session(app_handle.clone());
                         }
                     })
             {
