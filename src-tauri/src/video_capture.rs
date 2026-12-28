@@ -1293,19 +1293,10 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                 let dda_graph = format!(
                     "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:dup_frames=1:offset_x={rel_x}:offset_y={rel_y}:video_size={even_w}x{even_h},hwdownload,format=bgra,format=yuv420p"
                 );
-                cmd.args([
-                    "-thread_queue_size",
-                    "1024",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &dda_graph,
-                ]);
+                cmd.args(["-f", "lavfi", "-i", &dda_graph]);
             }
             DesktopCaptureBackend::GdiGrab => {
                 cmd.args([
-                    "-thread_queue_size",
-                    "1024",
                     "-f",
                     "gdigrab",
                     "-rtbufsize",
@@ -1348,8 +1339,6 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
 
     for dev in &audio_inputs {
         cmd.args([
-            "-thread_queue_size",
-            "1024",
             "-f",
             "dshow",
             "-rtbufsize",
