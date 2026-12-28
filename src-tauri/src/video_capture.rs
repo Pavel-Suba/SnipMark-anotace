@@ -657,12 +657,18 @@ fn register_video_for_playback(app: &AppHandle, file_path: PathBuf) -> Result<St
 }
 
 // =========================================================================
-// Nativní 1px Win32 rámeček snímané oblasti (0 ms start, bez WebView2,
-// bez titulkové lišty, 100 % průchozí pro myš a vyloučený ze záznamu)
+// Nativní 1px Win32 rámeček snímané oblasti složený ze 4 nezávislých 1px lišt
+// VNE snímané oblasti (0 % překryv s obrazem -> žádné brzdění DWM/gdigrab na 3 FPS,
+// bez WebView2, bez titulkové lišty, 100 % průchozí pro myš a vyloučený ze záznamu)
 // =========================================================================
 
 #[cfg(target_os = "windows")]
-static NATIVE_BORDER_HWND: AtomicIsize = AtomicIsize::new(0);
+static NATIVE_BORDER_HWNDS: [AtomicIsize; 4] = [
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+];
 #[cfg(target_os = "windows")]
 static NATIVE_BORDER_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "windows")]
@@ -682,7 +688,7 @@ const WDA_EXCLUDEFROMCAPTURE_FLAG: u32 = 0x0000_0011;
 #[cfg(target_os = "windows")]
 const WM_APP_UPDATE_BORDER: u32 = 0x8001; // WM_APP + 1
 #[cfg(target_os = "windows")]
-const WM_APP_ENSURE_TOPMOST: u32 = 0x8002; // WM_APP + 2
+const WM_APP_CLOSE_LAST: u32 = 0x8003; // WM_APP + 3
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn native_border_wnd_proc(
@@ -697,8 +703,7 @@ unsafe extern "system" fn native_border_wnd_proc(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, DestroyWindow, GetClientRect, PostQuitMessage, SetLayeredWindowAttributes,
-        SetWindowPos, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT,
+        LWA_ALPHA, LWA_COLORKEY, WM_CLOSE, WM_ERASEBKGND, WM_PAINT,
     };
 
     match msg {
@@ -730,50 +735,38 @@ unsafe extern "system" fn native_border_wnd_proc(
                     BORDER_COLOR_RECORDING
                 };
                 let dash_brush = CreateSolidBrush(dash_color);
-                if !dash_brush.is_null() && w >= 2 && h >= 2 {
+                if !dash_brush.is_null() && w >= 1 && h >= 1 {
                     let dash = 6i32;
                     let step = 11i32;
 
-                    // Horní a spodní 1px přerušovaná hrana
-                    let mut x = 0i32;
-                    while x < w {
-                        let x2 = (x + dash).min(w);
-                        let top_seg = RECT {
-                            left: x,
-                            top: 0,
-                            right: x2,
-                            bottom: 1,
-                        };
-                        let bot_seg = RECT {
-                            left: x,
-                            top: h - 1,
-                            right: x2,
-                            bottom: h,
-                        };
-                        FillRect(hdc, &top_seg, dash_brush);
-                        FillRect(hdc, &bot_seg, dash_brush);
-                        x += step;
-                    }
-
-                    // Levá a pravá 1px přerušovaná hrana
-                    let mut y = 0i32;
-                    while y < h {
-                        let y2 = (y + dash).min(h);
-                        let left_seg = RECT {
-                            left: 0,
-                            top: y,
-                            right: 1,
-                            bottom: y2,
-                        };
-                        let right_seg = RECT {
-                            left: w - 1,
-                            top: y,
-                            right: w,
-                            bottom: y2,
-                        };
-                        FillRect(hdc, &left_seg, dash_brush);
-                        FillRect(hdc, &right_seg, dash_brush);
-                        y += step;
+                    if w >= h {
+                        // Vodorovná 1px přerušovaná linka (horní / spodní hrana)
+                        let mut x = 0i32;
+                        while x < w {
+                            let x2 = (x + dash).min(w);
+                            let seg = RECT {
+                                left: x,
+                                top: 0,
+                                right: x2,
+                                bottom: h,
+                            };
+                            FillRect(hdc, &seg, dash_brush);
+                            x += step;
+                        }
+                    } else {
+                        // Svislá 1px přerušovaná linka (levá / pravá hrana)
+                        let mut y = 0i32;
+                        while y < h {
+                            let y2 = (y + dash).min(h);
+                            let seg = RECT {
+                                left: 0,
+                                top: y,
+                                right: w,
+                                bottom: y2,
+                            };
+                            FillRect(hdc, &seg, dash_brush);
+                            y += step;
+                        }
                     }
 
                     DeleteObject(dash_brush);
@@ -786,35 +779,15 @@ unsafe extern "system" fn native_border_wnd_proc(
             let paused = NATIVE_BORDER_PAUSED.load(Ordering::Relaxed);
             let alpha: u8 = if paused { 140 } else { 242 };
             SetLayeredWindowAttributes(hwnd, BORDER_COLOR_KEY, alpha, LWA_COLORKEY | LWA_ALPHA);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
             InvalidateRect(hwnd, std::ptr::null(), 0);
-            0
-        }
-        WM_APP_ENSURE_TOPMOST => {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
             0
         }
         WM_CLOSE => {
             DestroyWindow(hwnd);
             0
         }
-        WM_DESTROY => {
+        WM_APP_CLOSE_LAST => {
+            DestroyWindow(hwnd);
             PostQuitMessage(0);
             0
         }
@@ -824,9 +797,7 @@ unsafe extern "system" fn native_border_wnd_proc(
 
 #[cfg(target_os = "windows")]
 fn open_native_video_border(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, monitor: &MonitorInfo) {
-    use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF,
-    };
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
         SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
@@ -839,18 +810,29 @@ fn open_native_video_border(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, moni
     NATIVE_BORDER_PAUSED.store(false, Ordering::SeqCst);
     let my_gen = NATIVE_BORDER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
-    // 1 px vně snímané oblasti (u hranice monitoru se bezpečně přichytí dovnitř okraje)
-    let left = (cap_x - 1).max(monitor.x);
-    let top = (cap_y - 1).max(monitor.y);
+    // 4 samostatné 1px tenké proužky 1 px VNĚ snímané oblasti (nepřekrývají ani 1 px nahrávaného obsahu)
     let mon_right = monitor.x + (monitor.width as i32);
     let mon_bottom = monitor.y + (monitor.height as i32);
-    let right = (cap_x + (cap_w as i32) + 1).min(mon_right);
-    let bottom = (cap_y + (cap_h as i32) + 1).min(mon_bottom);
-    let w = (right - left).max(4);
-    let h = (bottom - top).max(4);
+    let cap_right = (cap_x + (cap_w as i32)).min(mon_right);
+    let cap_bottom = (cap_y + (cap_h as i32)).min(mon_bottom);
+
+    let left = (cap_x - 1).max(monitor.x);
+    let top = (cap_y - 1).max(monitor.y);
+    let right = (cap_right + 1).min(mon_right);
+    let bottom = (cap_bottom + 1).min(mon_bottom);
+    let total_w = (right - left).max(4);
+    let total_h = (bottom - top).max(4);
+    let side_h = (total_h - 2).max(1);
+
+    let strips: [(i32, i32, i32, i32); 4] = [
+        (left, top, total_w, 1),          // Horní hrana
+        (left, bottom - 1, total_w, 1),   // Spodní hrana
+        (left, top + 1, 1, side_h),       // Levá hrana
+        (right - 1, top + 1, 1, side_h),  // Pravá hrana
+    ];
 
     thread::spawn(move || unsafe {
-        let class_name: Vec<u16> = "SnipMarkVideoBorderWnd\0".encode_utf16().collect();
+        let class_name: Vec<u16> = "SnipMarkVideoBorderStrip\0".encode_utf16().collect();
         if !NATIVE_BORDER_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(native_border_wnd_proc);
@@ -864,64 +846,60 @@ fn open_native_video_border(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, moni
             | WS_EX_NOACTIVATE
             | WS_EX_LAYERED;
 
-        let hwnd = CreateWindowExW(
-            ex_style,
-            class_name.as_ptr(),
-            std::ptr::null(),
-            WS_POPUP,
-            left,
-            top,
-            w,
-            h,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        );
+        let mut created: [HWND; 4] = [std::ptr::null_mut(); 4];
+        let mut any_created = false;
 
-        if hwnd.is_null() {
+        for (idx, &(sx, sy, sw, sh)) in strips.iter().enumerate() {
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                sx,
+                sy,
+                sw,
+                sh,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if !hwnd.is_null() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_FLAG);
+                SetLayeredWindowAttributes(hwnd, BORDER_COLOR_KEY, 242, LWA_COLORKEY | LWA_ALPHA);
+                created[idx] = hwnd;
+                any_created = true;
+            }
+        }
+
+        if !any_created {
             return;
         }
 
         if NATIVE_BORDER_GEN.load(Ordering::SeqCst) != my_gen {
-            DestroyWindow(hwnd);
+            for hwnd in created {
+                if !hwnd.is_null() {
+                    DestroyWindow(hwnd);
+                }
+            }
             return;
         }
 
-        // Vyloučíme 1px rámeček ze záznamu obrazovky (vidí ho výhradně uživatel)
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_FLAG);
-
-        // Vyřízneme celý vnitřek obdélníku: okno fyzicky zabírá jen 1px tenký obvod
-        let outer = CreateRectRgn(0, 0, w, h);
-        let inner = CreateRectRgn(1, 1, (w - 1).max(1), (h - 1).max(1));
-        if !outer.is_null() && !inner.is_null() {
-            CombineRgn(outer, outer, inner, RGN_DIFF);
-            DeleteObject(inner);
-            if SetWindowRgn(hwnd, outer, 1) == 0 {
-                DeleteObject(outer);
-            }
-        } else {
-            if !outer.is_null() {
-                DeleteObject(outer);
-            }
-            if !inner.is_null() {
-                DeleteObject(inner);
+        for (idx, &hwnd) in created.iter().enumerate() {
+            if !hwnd.is_null() {
+                NATIVE_BORDER_HWNDS[idx].store(hwnd as isize, Ordering::SeqCst);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
-
-        SetLayeredWindowAttributes(hwnd, BORDER_COLOR_KEY, 242, LWA_COLORKEY | LWA_ALPHA);
-        NATIVE_BORDER_HWND.store(hwnd as isize, Ordering::SeqCst);
-
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -929,12 +907,16 @@ fn open_native_video_border(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, moni
             DispatchMessageW(&msg);
         }
 
-        let _ = NATIVE_BORDER_HWND.compare_exchange(
-            hwnd as isize,
-            0,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        for (idx, &hwnd) in created.iter().enumerate() {
+            if !hwnd.is_null() {
+                let _ = NATIVE_BORDER_HWNDS[idx].compare_exchange(
+                    hwnd as isize,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+        }
     });
 }
 
@@ -944,23 +926,12 @@ fn update_native_video_border_paused(paused: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
     NATIVE_BORDER_PAUSED.store(paused, Ordering::SeqCst);
-    let raw = NATIVE_BORDER_HWND.load(Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            PostMessageW(raw as HWND, WM_APP_UPDATE_BORDER, 0, 0);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn keep_native_video_border_on_top() {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
-
-    let raw = NATIVE_BORDER_HWND.load(Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            PostMessageW(raw as HWND, WM_APP_ENSURE_TOPMOST, 0, 0);
+    for slot in &NATIVE_BORDER_HWNDS {
+        let raw = slot.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_APP_UPDATE_BORDER, 0, 0);
+            }
         }
     }
 }
@@ -971,10 +942,26 @@ fn close_native_video_border() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     NATIVE_BORDER_GEN.fetch_add(1, Ordering::SeqCst);
-    let raw = NATIVE_BORDER_HWND.swap(0, Ordering::SeqCst);
-    if raw != 0 {
+    let mut raws = [0isize; 4];
+    let mut last_idx: Option<usize> = None;
+    for (idx, slot) in NATIVE_BORDER_HWNDS.iter().enumerate() {
+        let raw = slot.swap(0, Ordering::SeqCst);
+        raws[idx] = raw;
+        if raw != 0 {
+            last_idx = Some(idx);
+        }
+    }
+
+    if let Some(last) = last_idx {
+        for (idx, &raw) in raws.iter().enumerate() {
+            if raw != 0 && idx != last {
+                unsafe {
+                    PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+        }
         unsafe {
-            PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+            PostMessageW(raws[last] as HWND, WM_APP_CLOSE_LAST, 0, 0);
         }
     }
 }
@@ -983,8 +970,6 @@ fn close_native_video_border() {
 fn open_native_video_border(_cap_x: i32, _cap_y: i32, _cap_w: u32, _cap_h: u32, _monitor: &MonitorInfo) {}
 #[cfg(not(target_os = "windows"))]
 fn update_native_video_border_paused(_paused: bool) {}
-#[cfg(not(target_os = "windows"))]
-fn keep_native_video_border_on_top() {}
 #[cfg(not(target_os = "windows"))]
 fn close_native_video_border() {}
 
@@ -1242,13 +1227,19 @@ fn select_initial_capture_backend(
             }
         }
 
-        // Na primárním monitoru rovnou zkusíme rychlý GPU ddagrab (bez blokující sondy);
-        // případný okamžitý pád zachytí automatický fallback na gdigrab a uloží do cache.
+        // Na primárním monitoru použijeme GPU ddagrab (output_idx=0), na sekundárních monitorech
+        // zkusíme odpovídající DXGI output_idx (bez blokující sondy; při selhání proběhne automatický fallback na gdigrab).
         if target.monitor.is_primary {
             DesktopCaptureBackend::DdaGrab { output_idx: 0 }
         } else {
-            // Na sekundárním monitoru startujeme ihned přes spolehlivý gdigrab (žádné 5× blokující sondy!)
-            DesktopCaptureBackend::GdiGrab
+            let guessed_idx = if target.monitor.index >= 2 {
+                (target.monitor.index - 1) as u32
+            } else {
+                1
+            };
+            DesktopCaptureBackend::DdaGrab {
+                output_idx: guessed_idx,
+            }
         }
     }
 }
@@ -1290,8 +1281,23 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
             DesktopCaptureBackend::DdaGrab { output_idx } => {
                 let rel_x = (rec.target.x - rec.target.monitor.x).max(0);
                 let rel_y = (rec.target.y - rec.target.monitor.y).max(0);
+                let max_w = rec
+                    .target
+                    .monitor
+                    .width
+                    .saturating_sub(rel_x as u32)
+                    & !1;
+                let max_h = rec
+                    .target
+                    .monitor
+                    .height
+                    .saturating_sub(rel_y as u32)
+                    & !1;
+                let dda_w = even_w.min(max_w.max(16)).max(16);
+                let dda_h = even_h.min(max_h.max(16)).max(16);
+                // output_fmt=bgra řeší 10bit/HDR displeje; převod do yuv420p necháváme vícevláknovému výstupu
                 let dda_graph = format!(
-                    "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:dup_frames=1:offset_x={rel_x}:offset_y={rel_y}:video_size={even_w}x{even_h},hwdownload,format=bgra,format=yuv420p"
+                    "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:dup_frames=1:output_fmt=bgra:offset_x={rel_x}:offset_y={rel_y}:video_size={dda_w}x{dda_h},hwdownload,format=bgra"
                 );
                 cmd.args(["-f", "lavfi", "-i", &dda_graph]);
             }
@@ -1300,7 +1306,9 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     "-f",
                     "gdigrab",
                     "-rtbufsize",
-                    "256M",
+                    "512M",
+                    "-probesize",
+                    "42M",
                     "-framerate",
                     &fps.to_string(),
                     "-offset_x",
@@ -1370,16 +1378,24 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
         cmd.args(["-map", "0:v:0", "-an"]);
     }
 
-    // Fragmentovaný MP4 při živém záznamu: okamžité zastavení bez přepisování celého souboru
-    // a 100 % ochrana proti poškození MP4 i při neočekávaném ukončení procesu.
+    // Fragmentovaný MP4 při živém záznamu: okamžité zastavení bez přepisování celého souboru,
+    // rychlý vícevláknový BGRA->YUV420P převod (fast_bilinear) a zero-latency kódování bez zasekávání FPS.
     let fps_str = fps.to_string();
     cmd.args([
+        "-filter_threads",
+        "0",
+        "-sws_flags",
+        "fast_bilinear",
         "-c:v",
         "libx264",
         "-preset",
         "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-threads",
+        "0",
         "-crf",
-        "21",
+        "22",
         "-pix_fmt",
         "yuv420p",
         "-fps_mode",
@@ -1790,19 +1806,15 @@ pub fn start_video_recording_workflow(
             }
         }
 
-        // 3. Periodický update času, velikosti souboru, hlídání živosti FFmpeg a topmost stavu rámečku
-        let mut tick_count: u32 = 0;
+        // 3. Periodický update času, velikosti souboru a hlídání živosti FFmpeg
         while !stop_flag.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(300));
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            tick_count = tick_count.wrapping_add(1);
-            if tick_count % 5 == 0 {
-                keep_native_video_border_on_top();
-            }
 
             let mut fatal_error: Option<String> = None;
+            let mut close_fx_on_recovery = false;
             let status_snapshot = {
                 let Ok(mut rec) = active_arc.lock() else {
                     break;
@@ -1829,6 +1841,10 @@ pub fn start_video_recording_workflow(
                             rec.capture_backend = DesktopCaptureBackend::GdiGrab;
                             let mon_id = rec.target.monitor.id;
                             cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
+                            if !rec.settings.enable_webcam_pip {
+                                rec.keep_fx_overlay_open = false;
+                                close_fx_on_recovery = true;
+                            }
                             if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
                                 rec.status.phase = "error".to_string();
                                 rec.status.message = Some(err.clone());
@@ -1861,6 +1877,12 @@ pub fn start_video_recording_workflow(
                     None
                 }
             };
+            if close_fx_on_recovery {
+                if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
+                    let _ = fx_win.hide();
+                    let _ = fx_win.close();
+                }
+            }
             if let Some(st) = status_snapshot {
                 emit_video_status(&app_clone, &st);
             }
