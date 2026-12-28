@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   GripHorizontal,
   Mic,
   MicOff,
@@ -70,9 +71,16 @@ export default function DesktopVideoHud() {
   const isCountdown = phase === 'countdown';
   const isPaused = phase === 'paused';
   const isFinalizing = phase === 'finalizing';
+  const isError = phase === 'error';
 
   return (
-    <div className="h-screen w-screen bg-slate-900 text-slate-100 border border-slate-700/90 flex items-center justify-between gap-2 px-3 select-none overflow-hidden">
+    <div
+      className={`h-screen w-screen text-slate-100 border flex items-center justify-between gap-2 px-3 select-none overflow-hidden ${
+        isError
+          ? 'bg-rose-950 border-rose-500/70'
+          : 'bg-slate-900 border-slate-700/90'
+      }`}
+    >
       {/* Přetažitelný úchyt okna */}
       <div
         data-tauri-drag-region
@@ -84,7 +92,17 @@ export default function DesktopVideoHud() {
           className="w-4 h-4 text-slate-500 shrink-0 pointer-events-none"
         />
 
-        {isCountdown ? (
+        {isError ? (
+          <div className="flex items-center gap-2 min-w-0 pointer-events-none">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span
+              className="text-xs font-medium text-rose-100 truncate"
+              title={status?.message || 'Nahrávání selhalo'}
+            >
+              {status?.message || 'Nahrávání selhalo'}
+            </span>
+          </div>
+        ) : isCountdown ? (
           <div className="flex items-center gap-2 pointer-events-none">
             <span className="w-6 h-6 rounded-md bg-rose-600 text-white font-mono tabular-nums text-sm font-bold flex items-center justify-center">
               {status?.countdownRemaining ?? 3}
@@ -116,7 +134,7 @@ export default function DesktopVideoHud() {
 
       {/* Ovládací tlačítka */}
       <div className="flex items-center gap-1.5 shrink-0">
-        {!isCountdown && (
+        {!isCountdown && !isError && (
           <>
             <button
               type="button"

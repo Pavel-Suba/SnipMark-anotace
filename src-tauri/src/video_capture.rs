@@ -1,10 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicIsize, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -219,6 +222,7 @@ struct ActiveVideoRecording {
     loopback_device: Option<String>,
     segments: Vec<PathBuf>,
     current_child: Option<Child>,
+    last_ffmpeg_stderr: Arc<Mutex<String>>,
     started_segment_at: Option<Instant>,
     accumulated_ms: u64,
     main_was_visible: bool,
@@ -226,6 +230,14 @@ struct ActiveVideoRecording {
     stop_flag: Arc<AtomicBool>,
     cancelled: bool,
     has_audio: bool,
+}
+
+#[derive(Clone)]
+struct CachedFfmpegEnv {
+    ffmpeg_path: PathBuf,
+    audio_devices: Vec<String>,
+    default_mic: Option<String>,
+    system_loopback: Option<String>,
 }
 
 struct LocalMediaServerState {
@@ -240,6 +252,9 @@ pub struct AppVideoState {
     last_status: Mutex<DesktopVideoStatus>,
     last_video_dims: Mutex<(u32, u32)>,
     media_server: Mutex<Option<LocalMediaServerState>>,
+    cached_ffmpeg: Mutex<Option<CachedFfmpegEnv>>,
+    cached_backends: Mutex<HashMap<u32, DesktopCaptureBackend>>,
+    pending_ready_video: Mutex<Option<DesktopVideoReadyPayload>>,
 }
 
 fn new_silent_command(program: &Path) -> Command {
@@ -388,6 +403,23 @@ fn classify_audio_devices(devices: &[String]) -> (Option<String>, Option<String>
 }
 
 pub fn check_desktop_ffmpeg_info(app: &AppHandle) -> DesktopFfmpegCheck {
+    // Pokud už máme prostředí nacachované, vrátíme ho okamžitě bez spouštění dalšího ffmpeg procesu
+    if let Some(state) = app.try_state::<AppVideoState>() {
+        let cached = state.cached_ffmpeg.lock().ok().and_then(|g| g.clone());
+        if let Some(env) = cached {
+            if env.ffmpeg_path.is_file() || env.ffmpeg_path.as_os_str() == "ffmpeg" || env.ffmpeg_path.as_os_str() == "ffmpeg.exe" {
+                return DesktopFfmpegCheck {
+                    available: true,
+                    path: Some(env.ffmpeg_path.to_string_lossy().to_string()),
+                    audio_devices: env.audio_devices,
+                    has_system_loopback: env.system_loopback.is_some(),
+                    system_loopback_device: env.system_loopback,
+                    default_mic_device: env.default_mic,
+                };
+            }
+        }
+    }
+
     let Some(ffmpeg_path) = resolve_ffmpeg_path(app) else {
         return DesktopFfmpegCheck {
             available: false,
@@ -401,6 +433,18 @@ pub fn check_desktop_ffmpeg_info(app: &AppHandle) -> DesktopFfmpegCheck {
 
     let audio_devices = detect_dshow_audio_devices(&ffmpeg_path);
     let (default_mic_device, system_loopback_device) = classify_audio_devices(&audio_devices);
+
+    if let Some(state) = app.try_state::<AppVideoState>() {
+        if let Ok(mut guard) = state.cached_ffmpeg.lock() {
+            *guard = Some(CachedFfmpegEnv {
+                ffmpeg_path: ffmpeg_path.clone(),
+                audio_devices: audio_devices.clone(),
+                default_mic: default_mic_device.clone(),
+                system_loopback: system_loopback_device.clone(),
+            });
+        };
+    }
+
     DesktopFfmpegCheck {
         available: true,
         path: Some(ffmpeg_path.to_string_lossy().to_string()),
@@ -613,11 +657,344 @@ fn register_video_for_playback(app: &AppHandle, file_path: PathBuf) -> Result<St
 }
 
 // =========================================================================
+// Nativní 1px Win32 rámeček snímané oblasti (0 ms start, bez WebView2,
+// bez titulkové lišty, 100 % průchozí pro myš a vyloučený ze záznamu)
+// =========================================================================
+
+#[cfg(target_os = "windows")]
+static NATIVE_BORDER_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static NATIVE_BORDER_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static NATIVE_BORDER_PAUSED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static NATIVE_BORDER_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+const BORDER_COLOR_KEY: u32 = 0x00FF_00FF;
+#[cfg(target_os = "windows")]
+const BORDER_COLOR_RECORDING: u32 = 0x0044_44EF; // #ef4444 (Win32 0x00BBGGRR)
+#[cfg(target_os = "windows")]
+const BORDER_COLOR_PAUSED: u32 = 0x000B_9EF5; // #f59e0b (Win32 0x00BBGGRR)
+#[cfg(target_os = "windows")]
+const WDA_EXCLUDEFROMCAPTURE_FLAG: u32 = 0x0000_0011;
+
+#[cfg(target_os = "windows")]
+const WM_APP_UPDATE_BORDER: u32 = 0x8001; // WM_APP + 1
+#[cfg(target_os = "windows")]
+const WM_APP_ENSURE_TOPMOST: u32 = 0x8002; // WM_APP + 2
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn native_border_wnd_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, DestroyWindow, GetClientRect, PostQuitMessage, SetLayeredWindowAttributes,
+        SetWindowPos, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT,
+    };
+
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetClientRect(hwnd, &mut rc);
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+
+                let key_brush = CreateSolidBrush(BORDER_COLOR_KEY);
+                if !key_brush.is_null() {
+                    FillRect(hdc, &rc, key_brush);
+                    DeleteObject(key_brush);
+                }
+
+                let paused = NATIVE_BORDER_PAUSED.load(Ordering::Relaxed);
+                let dash_color = if paused {
+                    BORDER_COLOR_PAUSED
+                } else {
+                    BORDER_COLOR_RECORDING
+                };
+                let dash_brush = CreateSolidBrush(dash_color);
+                if !dash_brush.is_null() && w >= 2 && h >= 2 {
+                    let dash = 6i32;
+                    let step = 11i32;
+
+                    // Horní a spodní 1px přerušovaná hrana
+                    let mut x = 0i32;
+                    while x < w {
+                        let x2 = (x + dash).min(w);
+                        let top_seg = RECT {
+                            left: x,
+                            top: 0,
+                            right: x2,
+                            bottom: 1,
+                        };
+                        let bot_seg = RECT {
+                            left: x,
+                            top: h - 1,
+                            right: x2,
+                            bottom: h,
+                        };
+                        FillRect(hdc, &top_seg, dash_brush);
+                        FillRect(hdc, &bot_seg, dash_brush);
+                        x += step;
+                    }
+
+                    // Levá a pravá 1px přerušovaná hrana
+                    let mut y = 0i32;
+                    while y < h {
+                        let y2 = (y + dash).min(h);
+                        let left_seg = RECT {
+                            left: 0,
+                            top: y,
+                            right: 1,
+                            bottom: y2,
+                        };
+                        let right_seg = RECT {
+                            left: w - 1,
+                            top: y,
+                            right: w,
+                            bottom: y2,
+                        };
+                        FillRect(hdc, &left_seg, dash_brush);
+                        FillRect(hdc, &right_seg, dash_brush);
+                        y += step;
+                    }
+
+                    DeleteObject(dash_brush);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_APP_UPDATE_BORDER => {
+            let paused = NATIVE_BORDER_PAUSED.load(Ordering::Relaxed);
+            let alpha: u8 = if paused { 140 } else { 242 };
+            SetLayeredWindowAttributes(hwnd, BORDER_COLOR_KEY, alpha, LWA_COLORKEY | LWA_ALPHA);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_APP_ENSURE_TOPMOST => {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_native_video_border(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, monitor: &MonitorInfo) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+        TranslateMessage, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    close_native_video_border();
+    NATIVE_BORDER_PAUSED.store(false, Ordering::SeqCst);
+    let my_gen = NATIVE_BORDER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    // 1 px vně snímané oblasti (u hranice monitoru se bezpečně přichytí dovnitř okraje)
+    let left = (cap_x - 1).max(monitor.x);
+    let top = (cap_y - 1).max(monitor.y);
+    let mon_right = monitor.x + (monitor.width as i32);
+    let mon_bottom = monitor.y + (monitor.height as i32);
+    let right = (cap_x + (cap_w as i32) + 1).min(mon_right);
+    let bottom = (cap_y + (cap_h as i32) + 1).min(mon_bottom);
+    let w = (right - left).max(4);
+    let h = (bottom - top).max(4);
+
+    thread::spawn(move || unsafe {
+        let class_name: Vec<u16> = "SnipMarkVideoBorderWnd\0".encode_utf16().collect();
+        if !NATIVE_BORDER_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(native_border_wnd_proc);
+            wc.lpszClassName = class_name.as_ptr();
+            RegisterClassW(&wc);
+        }
+
+        let ex_style = WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_LAYERED;
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            left,
+            top,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+
+        if hwnd.is_null() {
+            return;
+        }
+
+        if NATIVE_BORDER_GEN.load(Ordering::SeqCst) != my_gen {
+            DestroyWindow(hwnd);
+            return;
+        }
+
+        // Vyloučíme 1px rámeček ze záznamu obrazovky (vidí ho výhradně uživatel)
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_FLAG);
+
+        // Vyřízneme celý vnitřek obdélníku: okno fyzicky zabírá jen 1px tenký obvod
+        let outer = CreateRectRgn(0, 0, w, h);
+        let inner = CreateRectRgn(1, 1, (w - 1).max(1), (h - 1).max(1));
+        if !outer.is_null() && !inner.is_null() {
+            CombineRgn(outer, outer, inner, RGN_DIFF);
+            DeleteObject(inner);
+            if SetWindowRgn(hwnd, outer, 1) == 0 {
+                DeleteObject(outer);
+            }
+        } else {
+            if !outer.is_null() {
+                DeleteObject(outer);
+            }
+            if !inner.is_null() {
+                DeleteObject(inner);
+            }
+        }
+
+        SetLayeredWindowAttributes(hwnd, BORDER_COLOR_KEY, 242, LWA_COLORKEY | LWA_ALPHA);
+        NATIVE_BORDER_HWND.store(hwnd as isize, Ordering::SeqCst);
+
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = NATIVE_BORDER_HWND.compare_exchange(
+            hwnd as isize,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn update_native_video_border_paused(paused: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    NATIVE_BORDER_PAUSED.store(paused, Ordering::SeqCst);
+    let raw = NATIVE_BORDER_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as HWND, WM_APP_UPDATE_BORDER, 0, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn keep_native_video_border_on_top() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    let raw = NATIVE_BORDER_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as HWND, WM_APP_ENSURE_TOPMOST, 0, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn close_native_video_border() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    NATIVE_BORDER_GEN.fetch_add(1, Ordering::SeqCst);
+    let raw = NATIVE_BORDER_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_native_video_border(_cap_x: i32, _cap_y: i32, _cap_w: u32, _cap_h: u32, _monitor: &MonitorInfo) {}
+#[cfg(not(target_os = "windows"))]
+fn update_native_video_border_paused(_paused: bool) {}
+#[cfg(not(target_os = "windows"))]
+fn keep_native_video_border_on_top() {}
+#[cfg(not(target_os = "windows"))]
+fn close_native_video_border() {}
+
+// =========================================================================
 // Správa plovoucího HUD a transparentní FX vrstvy
 // =========================================================================
 
 pub fn close_video_windows(app: &AppHandle) {
-    for label in ["capture-video-hud", "capture-video-fx", "capture-video-border"] {
+    close_native_video_border();
+    for label in ["capture-video-hud", "capture-video-fx"] {
         if let Some(win) = app.get_webview_window(label) {
             let _ = win.hide();
             let _ = win.close();
@@ -686,37 +1063,6 @@ fn open_video_fx_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Resul
     .map_err(|e| format!("Nepodařilo se otevřít průhlednou FX vrstvu videa: {e}"))?;
 
     // Vrstva je ve výchozím stavu kliknutím průchozí (uživatel normálně ovládá aplikace pod ní)
-    let _ = win.set_ignore_cursor_events(true);
-    let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
-    let _ = win.set_size(PhysicalSize::new(monitor.width, monitor.height));
-    let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
-    let _ = win.show();
-    Ok(())
-}
-
-fn open_video_border_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window("capture-video-border") {
-        let _ = existing.close();
-    }
-
-    let win = WebviewWindowBuilder::new(
-        app,
-        "capture-video-border",
-        WebviewUrl::App("index.html?mode=capture-video-border".into()),
-    )
-    .title("SnipMark — Rámeček záznamu")
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .visible(false)
-    .build()
-    .map_err(|e| format!("Nepodařilo se otevřít rámeček snímané oblasti: {e}"))?;
-
-    // Rámeček je vyloučený ze záznamu (WDA_EXCLUDEFROMCAPTURE) a vždy kliknutím průchozí
-    let _ = win.set_content_protected(true);
     let _ = win.set_ignore_cursor_events(true);
     let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
     let _ = win.set_size(PhysicalSize::new(monitor.width, monitor.height));
@@ -855,131 +1201,72 @@ fn spawn_windows_input_fx_watcher(app: AppHandle, stop_flag: Arc<AtomicBool>) {
 fn spawn_windows_input_fx_watcher(_app: AppHandle, _stop_flag: Arc<AtomicBool>) {}
 
 // =========================================================================
-// Detekce a spuštění FFmpeg segmentu (primárně GPU ddagrab, fallback gdigrab)
+// Rychlý výběr backendu a spuštění FFmpeg segmentu (ddagrab + auto-fallback gdigrab)
 // =========================================================================
 
-#[cfg(target_os = "windows")]
-fn parse_ddagrab_dimensions(stderr_text: &str) -> Option<(u32, u32)> {
-    for line in stderr_text.lines() {
-        if let Some(idx) = line.find("with dimensions ") {
-            let rest = &line[idx + "with dimensions ".len()..];
-            let token = rest.split_whitespace().next()?;
-            let (w_str, h_str) = token.split_once('x')?;
-            let w = w_str.trim().parse::<u32>().ok()?;
-            let h = h_str.trim().parse::<u32>().ok()?;
-            if w > 0 && h > 0 {
-                return Some((w, h));
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "windows")]
-fn probe_ddagrab_graph(ffmpeg_path: &Path, graph: &str) -> Option<Option<(u32, u32)>> {
-    let output = new_silent_command(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "verbose",
-            "-f",
-            "lavfi",
-            "-i",
-            graph,
-            "-frames:v",
-            "1",
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    Some(parse_ddagrab_dimensions(&stderr_text))
-}
-
-#[cfg(target_os = "windows")]
-fn detect_desktop_capture_backend(
-    ffmpeg_path: &Path,
+fn select_initial_capture_backend(
+    app: &AppHandle,
     target: &VideoCaptureTarget,
 ) -> DesktopCaptureBackend {
-    let rel_x = target.x - target.monitor.x;
-    let rel_y = target.y - target.monitor.y;
-    let even_w = (target.width & !1).max(16);
-    let even_h = (target.height & !1).max(16);
-
-    // Pokud vybraná oblast přesahuje hranice jediného monitoru, použijeme kompatibilní gdigrab
-    if rel_x < 0
-        || rel_y < 0
-        || (rel_x as u32).saturating_add(even_w) > target.monitor.width
-        || (rel_y as u32).saturating_add(even_h) > target.monitor.height
+    #[cfg(not(target_os = "windows"))]
     {
+        let _ = (app, target);
         return DesktopCaptureBackend::GdiGrab;
     }
 
-    let rx = rel_x as u32;
-    let ry = rel_y as u32;
+    #[cfg(target_os = "windows")]
+    {
+        let rel_x = target.x - target.monitor.x;
+        let rel_y = target.y - target.monitor.y;
+        let even_w = (target.width & !1).max(16);
+        let even_h = (target.height & !1).max(16);
 
-    if target.monitor.is_primary {
-        let crop_graph = format!(
-            "ddagrab=output_idx=0:framerate=15:draw_mouse=1:dup_frames=1:offset_x={rx}:offset_y={ry}:video_size={even_w}x{even_h},hwdownload,format=bgra,format=yuv420p"
-        );
-        if let Some(parsed_dims) = probe_ddagrab_graph(ffmpeg_path, &crop_graph) {
-            if let Some((w, h)) = parsed_dims {
-                if w != target.monitor.width || h != target.monitor.height {
-                    return DesktopCaptureBackend::GdiGrab;
-                }
+        // Pokud oblast přesahuje hranice jediného monitoru, použijeme kompatibilní gdigrab
+        if rel_x < 0
+            || rel_y < 0
+            || (rel_x as u32).saturating_add(even_w) > target.monitor.width
+            || (rel_y as u32).saturating_add(even_h) > target.monitor.height
+        {
+            return DesktopCaptureBackend::GdiGrab;
+        }
+
+        // Pokud už známe ověřený backend z cache, vrátíme ho za 0 ms
+        if let Some(state) = app.try_state::<AppVideoState>() {
+            let cached = state
+                .cached_backends
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&target.monitor.id).copied());
+            if let Some(backend) = cached {
+                return backend;
             }
-            return DesktopCaptureBackend::DdaGrab { output_idx: 0 };
         }
-        return DesktopCaptureBackend::GdiGrab;
-    }
 
-    // Sekundární monitor: použijeme ddagrab pouze tehdy, pokud má dané rozlišení jednoznačný DXGI výstup
-    let mut matching_indices: Vec<u32> = Vec::new();
-    for idx in 0u32..4u32 {
-        let probe_graph = format!(
-            "ddagrab=output_idx={idx}:framerate=15:draw_mouse=1:dup_frames=1,hwdownload,format=bgra,format=yuv420p"
-        );
-        match probe_ddagrab_graph(ffmpeg_path, &probe_graph) {
-            Some(Some((w, h))) => {
-                if w == target.monitor.width && h == target.monitor.height {
-                    matching_indices.push(idx);
-                }
-            }
-            Some(None) => {}
-            None => break,
+        // Na primárním monitoru rovnou zkusíme rychlý GPU ddagrab (bez blokující sondy);
+        // případný okamžitý pád zachytí automatický fallback na gdigrab a uloží do cache.
+        if target.monitor.is_primary {
+            DesktopCaptureBackend::DdaGrab { output_idx: 0 }
+        } else {
+            // Na sekundárním monitoru startujeme ihned přes spolehlivý gdigrab (žádné 5× blokující sondy!)
+            DesktopCaptureBackend::GdiGrab
         }
     }
-
-    if matching_indices.len() == 1 {
-        let candidate_idx = matching_indices[0];
-        let crop_graph = format!(
-            "ddagrab=output_idx={candidate_idx}:framerate=15:draw_mouse=1:dup_frames=1:offset_x={rx}:offset_y={ry}:video_size={even_w}x{even_h},hwdownload,format=bgra,format=yuv420p"
-        );
-        if probe_ddagrab_graph(ffmpeg_path, &crop_graph).is_some() {
-            return DesktopCaptureBackend::DdaGrab {
-                output_idx: candidate_idx,
-            };
-        }
-    }
-
-    DesktopCaptureBackend::GdiGrab
 }
 
-#[cfg(not(target_os = "windows"))]
-fn detect_desktop_capture_backend(
-    _ffmpeg_path: &Path,
-    _target: &VideoCaptureTarget,
-) -> DesktopCaptureBackend {
-    DesktopCaptureBackend::GdiGrab
+fn cache_capture_backend(app: &AppHandle, monitor_id: u32, backend: DesktopCaptureBackend) {
+    if let Some(state) = app.try_state::<AppVideoState>() {
+        if let Ok(mut map) = state.cached_backends.lock() {
+            map.insert(monitor_id, backend);
+        };
+    }
+}
+
+fn read_ffmpeg_stderr_summary(stderr_arc: &Arc<Mutex<String>>) -> String {
+    stderr_arc
+        .lock()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
@@ -989,10 +1276,14 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
     let even_h = (rec.target.height & !1).max(16);
     let fps = rec.settings.fps.clamp(6, 60);
 
+    if let Ok(mut err_buf) = rec.last_ffmpeg_stderr.lock() {
+        err_buf.clear();
+    };
+
     let mut cmd = new_silent_command(&rec.ffmpeg_path);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
 
-    // Video vstup: primárně GPU Desktop Duplication (ddagrab), jinak optimalizovaný gdigrab
+    // Video vstup: primárně GPU Desktop Duplication (ddagrab), jinak spolehlivý gdigrab
     #[cfg(target_os = "windows")]
     {
         match rec.capture_backend {
@@ -1090,6 +1381,8 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
         cmd.args(["-map", "0:v:0", "-an"]);
     }
 
+    // Fragmentovaný MP4 při živém záznamu: okamžité zastavení bez přepisování celého souboru
+    // a 100 % ochrana proti poškození MP4 i při neočekávaném ukončení procesu.
     let fps_str = fps.to_string();
     cmd.args([
         "-c:v",
@@ -1107,7 +1400,7 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
         "-g",
         &fps_str,
         "-movflags",
-        "+faststart",
+        "+frag_keyframe+empty_moov+default_base_moof",
     ]);
 
     if !audio_inputs.is_empty() {
@@ -1118,11 +1411,41 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
     cmd.arg(&seg_path);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Nepodařilo se spustit záznam FFmpeg: {e}"))?;
+
+    // Sbíráme stderr FFmpeg na pozadí, aby nikdy neblokoval rouru a abychom znali přesnou příčinu chyby
+    if let Some(stderr) = child.stderr.take() {
+        let stderr_store = rec.last_ffmpeg_stderr.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut buf) = stderr_store.lock() {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(trimmed);
+                    if buf.len() > 1400 {
+                        let start = buf.len() - 1400;
+                        let safe_start = buf
+                            .char_indices()
+                            .find(|(idx, _)| *idx >= start)
+                            .map(|(idx, _)| idx)
+                            .unwrap_or(0);
+                        buf.drain(..safe_start);
+                    }
+                };
+            }
+        });
+    }
 
     rec.segments.push(seg_path);
     rec.current_child = Some(child);
@@ -1138,7 +1461,7 @@ fn stop_active_ffmpeg_segment(rec: &mut ActiveVideoRecording) {
     }
 
     if let Some(mut child) = rec.current_child.take() {
-        // Korektní ukončení FFmpeg zapsáním 'q' na stdin (zapíše platný MP4 moov atom)
+        // Korektní ukončení FFmpeg zapsáním 'q' na stdin
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(b"q\n");
             let _ = stdin.flush();
@@ -1149,12 +1472,12 @@ fn stop_active_ffmpeg_segment(rec: &mut ActiveVideoRecording) {
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => {
-                    if wait_start.elapsed() > Duration::from_secs(4) {
+                    if wait_start.elapsed() > Duration::from_secs(6) {
                         let _ = child.kill();
                         let _ = child.wait();
                         break;
                     }
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(35));
                 }
                 Err(_) => break,
             }
@@ -1178,26 +1501,56 @@ fn emit_video_status(app: &AppHandle, status: &DesktopVideoStatus) {
     let _ = app.emit("snipmark://video-status", status);
 }
 
+fn emit_video_error(app: &AppHandle, message: String) {
+    let _ = app.emit("snipmark://video-error", message);
+}
+
+pub fn take_pending_video_ready(app: &AppHandle) -> Option<DesktopVideoReadyPayload> {
+    let state = app.try_state::<AppVideoState>()?;
+    let payload = state.pending_ready_video.lock().ok().and_then(|mut g| g.take());
+    payload
+}
+
 pub fn start_video_recording_workflow(
     app: AppHandle,
     target: VideoCaptureTarget,
     settings: VideoRecordingSettings,
     main_was_visible: bool,
 ) -> Result<(), String> {
-    let ffmpeg_path = resolve_ffmpeg_path(&app).ok_or_else(|| {
-        "Nativní kodér FFmpeg nebyl nalezen. Nainstalujte produkční verzi SnipMark nebo přidejte ffmpeg.exe do PATH.".to_string()
-    })?;
+    // Nejprve vyčteme cachovanou cestu k FFmpeg a audio zařízením (0 ms bez spouštění podprocesu)
+    let cached_env = if let Some(state) = app.try_state::<AppVideoState>() {
+        let env = state.cached_ffmpeg.lock().ok().and_then(|g| g.clone());
+        env
+    } else {
+        None
+    };
+
+    let ffmpeg_path = match cached_env.as_ref() {
+        Some(env)
+            if env.ffmpeg_path.is_file()
+                || env.ffmpeg_path.as_os_str() == "ffmpeg"
+                || env.ffmpeg_path.as_os_str() == "ffmpeg.exe" =>
+        {
+            env.ffmpeg_path.clone()
+        }
+        _ => resolve_ffmpeg_path(&app).ok_or_else(|| {
+            "Nativní kodér FFmpeg nebyl nalezen. Nainstalujte produkční verzi SnipMark nebo přidejte ffmpeg.exe do PATH.".to_string()
+        })?,
+    };
 
     // Pokud již probíhá předchozí záznam, korektně ho zrušíme
     let _ = handle_video_control_command(&app, VideoControlCommand::Cancel);
 
     close_all_capture_overlays(&app);
 
-    let audio_devices = detect_dshow_audio_devices(&ffmpeg_path);
-    let (mic_device, loopback_device) = classify_audio_devices(&audio_devices);
-
     let want_mic = settings.audio_mode == "mic" || settings.audio_mode == "both";
     let want_sys = settings.audio_mode == "system" || settings.audio_mode == "both";
+    let needs_audio_probe = (want_mic || want_sys) && cached_env.is_none();
+
+    let (mic_device, loopback_device) = match cached_env {
+        Some(env) => (env.default_mic, env.system_loopback),
+        None => (None, None),
+    };
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1209,6 +1562,7 @@ pub fn start_video_recording_workflow(
 
     let even_w = (target.width & !1).max(16);
     let even_h = (target.height & !1).max(16);
+    let initial_backend = select_initial_capture_backend(&app, &target);
 
     let initial_status = DesktopVideoStatus {
         phase: if settings.countdown_seconds > 0 {
@@ -1222,8 +1576,8 @@ pub fn start_video_recording_workflow(
         width: even_w,
         height: even_h,
         file_size_bytes: 0,
-        mic_enabled: want_mic && mic_device.is_some(),
-        system_audio_enabled: want_sys && loopback_device.is_some(),
+        mic_enabled: want_mic && (mic_device.is_some() || needs_audio_probe),
+        system_audio_enabled: want_sys && (loopback_device.is_some() || needs_audio_probe),
         highlight_clicks: settings.highlight_clicks,
         show_keystrokes: settings.show_keystrokes,
         enable_webcam_pip: settings.enable_webcam_pip,
@@ -1240,19 +1594,19 @@ pub fn start_video_recording_workflow(
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let ffmpeg_for_probe = ffmpeg_path.clone();
-    let target_for_probe = target.clone();
+    let ffmpeg_for_audio = ffmpeg_path.clone();
     let active_arc = Arc::new(Mutex::new(ActiveVideoRecording {
         ffmpeg_path,
         temp_dir,
         target: target.clone(),
         settings: settings.clone(),
-        capture_backend: DesktopCaptureBackend::GdiGrab,
+        capture_backend: initial_backend,
         keep_fx_overlay_open: false,
         mic_device,
         loopback_device,
         segments: Vec::new(),
         current_child: None,
+        last_ffmpeg_stderr: Arc::new(Mutex::new(String::new())),
         started_segment_at: None,
         accumulated_ms: 0,
         main_was_visible,
@@ -1267,22 +1621,50 @@ pub fn start_video_recording_workflow(
         if let Ok(mut guard) = state.active.lock() {
             *guard = Some(active_arc.clone());
         };
+        if let Ok(mut pending) = state.pending_ready_video.lock() {
+            *pending = None;
+        };
     }
 
     emit_video_status(&app, &initial_status);
 
-    // Otevřeme ovládací HUD a jemný rámeček snímané oblasti (obojí vyloučeno ze záznamu); FX vrstvu otevřeme až podle dostupného GPU backendu
+    // Okamžitě otevřeme ovládací HUD a nativní 1px Win32 rámeček (obojí skryté ze záznamu, 0 ms blokování)
     open_video_hud_window(&app, &target.monitor)?;
-    let _ = open_video_border_window(&app, &target.monitor);
+    open_native_video_border(target.x, target.y, even_w, even_h, &target.monitor);
+
+    // FX vrstvu (kliknutí / klávesy / webkamera) otevřeme souběžně s odpočtem, aby na „1“ nic nezdržovala
+    let passive_fx_requested = settings.highlight_clicks || settings.show_keystrokes;
+    let open_fx_now = match initial_backend {
+        DesktopCaptureBackend::DdaGrab { .. } => {
+            passive_fx_requested || settings.enable_webcam_pip
+        }
+        DesktopCaptureBackend::GdiGrab => settings.enable_webcam_pip,
+    };
+    if open_fx_now {
+        if let Ok(mut rec) = active_arc.lock() {
+            rec.keep_fx_overlay_open = true;
+        };
+        let _ = open_video_fx_overlay_window(&app, &target.monitor);
+        if passive_fx_requested {
+            spawn_windows_input_fx_watcher(app.clone(), stop_flag.clone());
+        }
+    }
 
     let app_clone = app.clone();
     thread::spawn(move || {
-        // Sonda ddagrab běží souběžně s odpočtem, aby nezpozdila start záznamu
-        let probe_handle = thread::spawn(move || {
-            detect_desktop_capture_backend(&ffmpeg_for_probe, &target_for_probe)
-        });
+        // Pokud nebyla zvuková zařízení ještě nacachovaná a uživatel zvuk chce, zjistíme je na pozadí během odpočtu
+        let audio_probe_handle = if needs_audio_probe {
+            let ff = ffmpeg_for_audio.clone();
+            Some(thread::spawn(move || {
+                let devices = detect_dshow_audio_devices(&ff);
+                let (mic, lb) = classify_audio_devices(&devices);
+                (devices, mic, lb)
+            }))
+        } else {
+            None
+        };
 
-        // 1. Odpočet před začátkem
+        // 1. Odpočet před začátkem (přesné 1s takty bez zamrzání na jedničce)
         let countdown = settings.countdown_seconds;
         if countdown > 0 {
             for rem in (1..=countdown).rev() {
@@ -1312,68 +1694,173 @@ pub fn start_video_recording_workflow(
             return;
         }
 
-        let detected_backend = probe_handle
-            .join()
-            .unwrap_or(DesktopCaptureBackend::GdiGrab);
+        // Doplnění detekovaných audio zařízení, pokud běžela sonda na pozadí
+        if let Some(handle) = audio_probe_handle {
+            if let Ok((devices, mic, lb)) = handle.join() {
+                if let Some(state) = app_clone.try_state::<AppVideoState>() {
+                    if let Ok(mut guard) = state.cached_ffmpeg.lock() {
+                        *guard = Some(CachedFfmpegEnv {
+                            ffmpeg_path: ffmpeg_for_audio.clone(),
+                            audio_devices: devices,
+                            default_mic: mic.clone(),
+                            system_loopback: lb.clone(),
+                        });
+                    };
+                }
+                if let Ok(mut rec) = active_arc.lock() {
+                    rec.mic_device = mic.clone();
+                    rec.loopback_device = lb.clone();
+                    rec.status.mic_enabled = want_mic && mic.is_some();
+                    rec.status.system_audio_enabled = want_sys && lb.is_some();
+                };
+            }
+        }
 
         if stop_flag.load(Ordering::Relaxed) {
             return;
         }
 
-        // V režimu ddagrab (GPU) mohou kliknutí i klávesy běžet plynule (overlay v klidu nespouští rAF).
-        // V nouzovém gdigrab režimu pasivní celoobrazovkové průhledné okno neotevíráme,
-        // aby CAPTUREBLT nesrážel záznam na ~3 fps (Kreslit ho otevře až na vyžádání).
-        let passive_fx_requested = settings.highlight_clicks || settings.show_keystrokes;
-        let open_fx_now = match detected_backend {
-            DesktopCaptureBackend::DdaGrab { .. } => {
-                passive_fx_requested || settings.enable_webcam_pip
-            }
-            DesktopCaptureBackend::GdiGrab => settings.enable_webcam_pip,
-        };
-
-        if open_fx_now {
-            let _ = open_video_fx_overlay_window(&app_clone, &target.monitor);
-            if passive_fx_requested {
-                spawn_windows_input_fx_watcher(app_clone.clone(), stop_flag.clone());
-            }
-        }
-
-        // 2. Spuštění FFmpeg nahrávání
-        {
+        // 2. Okamžité spuštění FFmpeg nahrávání
+        let spawned_backend = {
             let Ok(mut rec) = active_arc.lock() else {
                 return;
             };
             if rec.cancelled {
                 return;
             }
-            rec.capture_backend = detected_backend;
-            rec.keep_fx_overlay_open = open_fx_now;
             if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
                 rec.status.phase = "error".to_string();
-                rec.status.message = Some(err);
+                rec.status.message = Some(err.clone());
                 let st = rec.status.clone();
                 drop(rec);
                 emit_video_status(&app_clone, &st);
+                emit_video_error(&app_clone, err);
                 return;
             }
             rec.status.phase = "recording".to_string();
             rec.status.countdown_remaining = 0;
             let st = rec.status.clone();
+            let backend = rec.capture_backend;
             drop(rec);
             emit_video_status(&app_clone, &st);
+            backend
+        };
+
+        // Rychlá kontrola zdraví prvního segmentu: pokud GPU ddagrab na tomto PC/monitoru okamžitě selže,
+        // bez přerušení přepneme na stabilní gdigrab a uložíme to do cache.
+        if matches!(spawned_backend, DesktopCaptureBackend::DdaGrab { .. }) {
+            thread::sleep(Duration::from_millis(380));
+            if !stop_flag.load(Ordering::Relaxed) {
+                let mut close_fx_window = false;
+                let mut fallback_error: Option<(DesktopVideoStatus, String)> = None;
+                if let Ok(mut rec) = active_arc.lock() {
+                    let mut fallback_needed = false;
+                    if rec.status.phase == "recording" {
+                        if let Some(ref mut child) = rec.current_child {
+                            if let Ok(Some(exit_status)) = child.try_wait() {
+                                if !exit_status.success() {
+                                    fallback_needed = true;
+                                }
+                            }
+                        }
+                    }
+                    if fallback_needed {
+                        rec.current_child = None;
+                        rec.started_segment_at = None;
+                        if let Some(failed_seg) = rec.segments.pop() {
+                            let _ = fs::remove_file(failed_seg);
+                        }
+                        rec.capture_backend = DesktopCaptureBackend::GdiGrab;
+                        let mon_id = rec.target.monitor.id;
+                        cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
+                        if !rec.settings.enable_webcam_pip {
+                            rec.keep_fx_overlay_open = false;
+                            close_fx_window = true;
+                        }
+                        if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
+                            rec.status.phase = "error".to_string();
+                            rec.status.message = Some(err.clone());
+                            fallback_error = Some((rec.status.clone(), err));
+                        }
+                    } else if rec.status.phase == "recording" {
+                        let mon_id = rec.target.monitor.id;
+                        cache_capture_backend(&app_clone, mon_id, spawned_backend);
+                    }
+                };
+                if close_fx_window {
+                    if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
+                        let _ = fx_win.hide();
+                        let _ = fx_win.close();
+                    }
+                }
+                if let Some((st, err)) = fallback_error {
+                    emit_video_status(&app_clone, &st);
+                    emit_video_error(&app_clone, err);
+                    return;
+                }
+            }
         }
 
-        // 3. Periodický update času a velikosti souboru do HUD
+        // 3. Periodický update času, velikosti souboru, hlídání živosti FFmpeg a topmost stavu rámečku
+        let mut tick_count: u32 = 0;
         while !stop_flag.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(300));
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            tick_count = tick_count.wrapping_add(1);
+            if tick_count % 5 == 0 {
+                keep_native_video_border_on_top();
+            }
+
+            let mut fatal_error: Option<String> = None;
             let status_snapshot = {
                 let Ok(mut rec) = active_arc.lock() else {
                     break;
                 };
                 if rec.status.phase == "recording" {
+                    // Kontrola, zda proces FFmpeg neočekávaně neskončil (např. DXGI_ERROR_ACCESS_LOST při přepnutí oken)
+                    let exited_unexpectedly = rec
+                        .current_child
+                        .as_mut()
+                        .and_then(|c| c.try_wait().ok().flatten());
+
+                    if let Some(exit_status) = exited_unexpectedly {
+                        if let Some(started) = rec.started_segment_at.take() {
+                            rec.accumulated_ms = rec
+                                .accumulated_ms
+                                .saturating_add(started.elapsed().as_millis() as u64);
+                        }
+                        rec.current_child = None;
+
+                        if matches!(rec.capture_backend, DesktopCaptureBackend::DdaGrab { .. })
+                            && !rec.cancelled
+                        {
+                            // Automatické zotavení na gdigrab bez ztráty dosavadního záznamu
+                            rec.capture_backend = DesktopCaptureBackend::GdiGrab;
+                            let mon_id = rec.target.monitor.id;
+                            cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
+                            if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
+                                rec.status.phase = "error".to_string();
+                                rec.status.message = Some(err.clone());
+                                fatal_error = Some(err);
+                            }
+                        } else if !rec.cancelled {
+                            let stderr_msg = read_ffmpeg_stderr_summary(&rec.last_ffmpeg_stderr);
+                            let msg = if stderr_msg.is_empty() {
+                                format!(
+                                    "Záznam videa byl nečekaně přerušen (FFmpeg kód {}).",
+                                    exit_status.code().unwrap_or(-1)
+                                )
+                            } else {
+                                format!("Záznam videa selhal: {stderr_msg}")
+                            };
+                            rec.status.phase = "error".to_string();
+                            rec.status.message = Some(msg.clone());
+                            fatal_error = Some(msg);
+                        }
+                    }
+
                     let cur_seg_ms = rec
                         .started_segment_at
                         .map(|t| t.elapsed().as_millis() as u64)
@@ -1387,6 +1874,11 @@ pub fn start_video_recording_workflow(
             };
             if let Some(st) = status_snapshot {
                 emit_video_status(&app_clone, &st);
+            }
+            if let Some(err_msg) = fatal_error {
+                close_native_video_border();
+                emit_video_error(&app_clone, err_msg);
+                break;
             }
         }
     });
@@ -1479,7 +1971,6 @@ pub fn handle_video_control_command(
                 .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
             if rec.mic_device.is_some() {
                 rec.status.mic_enabled = !rec.status.mic_enabled;
-                // Pokud právě nahráváme, plynule rozdělíme segment s novým stavem mikrofonu
                 if rec.status.phase == "recording" {
                     stop_active_ffmpeg_segment(&mut rec);
                     let _ = spawn_ffmpeg_segment(&mut rec);
@@ -1515,6 +2006,7 @@ pub fn handle_video_control_command(
                 rec.status.file_size_bytes = compute_segments_size(&rec.segments);
                 let st = rec.status.clone();
                 drop(rec);
+                update_native_video_border_paused(true);
                 emit_video_status(app, &st);
             }
         }
@@ -1527,6 +2019,7 @@ pub fn handle_video_control_command(
                 rec.status.phase = "recording".to_string();
                 let st = rec.status.clone();
                 drop(rec);
+                update_native_video_border_paused(false);
                 emit_video_status(app, &st);
             }
         }
@@ -1573,6 +2066,7 @@ pub fn handle_video_control_command(
                     fps,
                     elapsed_ms,
                     has_audio,
+                    stderr_arc,
                 ) = {
                     let Ok(mut rec) = active_arc.lock() else {
                         return;
@@ -1593,6 +2087,7 @@ pub fn handle_video_control_command(
                         rec.status.fps,
                         rec.accumulated_ms.max(200),
                         rec.has_audio,
+                        rec.last_ffmpeg_stderr.clone(),
                     )
                 };
 
@@ -1604,13 +2099,43 @@ pub fn handle_video_control_command(
                     .collect();
 
                 if valid_segments.is_empty() {
+                    let stderr_summary = read_ffmpeg_stderr_summary(&stderr_arc);
                     let _ = fs::remove_dir_all(&temp_dir);
+                    emit_video_status(&app_clone, &DesktopVideoStatus::default());
                     restore_main_window(&app_clone);
+                    let err_msg = if stderr_summary.is_empty() {
+                        "Záznam neobsahuje žádná video data (FFmpeg nezapsal žádný snímek). Zkuste nahrávání spustit znovu.".to_string()
+                    } else {
+                        format!("Nahrávání videa selhalo: {stderr_summary}")
+                    };
+                    emit_video_error(&app_clone, err_msg);
                     return;
                 }
 
+                // Pro 1 i více fragmentovaných segmentů uděláme rychlý bez-rekódovací remux (-c copy +faststart)
+                // pro přesnou délku a plynulé přetáčení v HTML5 <video>; při selhání použijeme přímo platný segment.
                 let final_path = if valid_segments.len() == 1 {
-                    valid_segments[0].clone()
+                    let remuxed_path = temp_dir.join("final.mp4");
+                    let remux_ok = new_silent_command(&ffmpeg_path)
+                        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                        .arg(&valid_segments[0])
+                        .args(["-c", "copy", "-movflags", "+faststart"])
+                        .arg(&remuxed_path)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+
+                    if remux_ok
+                        && fs::metadata(&remuxed_path)
+                            .map(|m| m.len() > 256)
+                            .unwrap_or(false)
+                    {
+                        remuxed_path
+                    } else {
+                        valid_segments[0].clone()
+                    }
                 } else {
                     let list_path = temp_dir.join("concat.txt");
                     let merged_path = temp_dir.join("merged.mp4");
@@ -1644,7 +2169,11 @@ pub fn handle_video_control_command(
                         .map(|s| s.success())
                         .unwrap_or(false);
 
-                    if concat_ok && merged_path.is_file() {
+                    if concat_ok
+                        && fs::metadata(&merged_path)
+                            .map(|m| m.len() > 256)
+                            .unwrap_or(false)
+                    {
                         merged_path
                     } else {
                         valid_segments[0].clone()
@@ -1671,13 +2200,23 @@ pub fn handle_video_control_command(
                             size_bytes,
                             has_audio,
                         };
+                        // Uložíme hotové video i jako pending zálohu pro případ, že by se hlavní okno teprve probouzelo
+                        if let Some(video_state) = app_clone.try_state::<AppVideoState>() {
+                            if let Ok(mut slot) = video_state.pending_ready_video.lock() {
+                                *slot = Some(payload.clone());
+                            };
+                        }
                         emit_video_status(&app_clone, &DesktopVideoStatus::default());
                         restore_main_window(&app_clone);
                         let _ = app_clone.emit("snipmark://video-ready", payload);
                     }
                     Err(err) => {
-                        eprintln!("Nepodařilo se zpřístupnit nahrané video: {err}");
+                        emit_video_status(&app_clone, &DesktopVideoStatus::default());
                         restore_main_window(&app_clone);
+                        emit_video_error(
+                            &app_clone,
+                            format!("Nepodařilo se otevřít nahrané video v editoru: {err}"),
+                        );
                     }
                 }
             });

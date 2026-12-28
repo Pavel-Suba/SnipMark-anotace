@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Keyboard,
+  Loader2,
   Mic,
   MicOff,
   MousePointerClick,
@@ -38,7 +39,7 @@ interface VideoRecordingDialogProps {
   settings: VideoRecordingSettings;
   onSettingsChange: (next: VideoRecordingSettings) => void;
   onClose: () => void;
-  onStartDesktopCapture: (settings: VideoRecordingSettings) => void;
+  onStartDesktopCapture: (settings: VideoRecordingSettings) => Promise<boolean | void> | void;
   onStartWebRecording: (settings: VideoRecordingSettings) => void;
 }
 
@@ -53,6 +54,13 @@ export function VideoRecordingDialog({
   const isDesktop = isTauriDesktop();
   const [ffmpegInfo, setFfmpegInfo] = useState<DesktopFfmpegCheck | null>(null);
   const [checkingDesktop, setCheckingDesktop] = useState(false);
+  const [isLaunchingDesktop, setIsLaunchingDesktop] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setIsLaunchingDesktop(false);
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open || !isDesktop) return;
@@ -369,20 +377,36 @@ export function VideoRecordingDialog({
 
             <button
               type="button"
-              disabled={checkingDesktop || (isDesktop && !canUseNativeDesktop)}
-              onClick={() => {
-                onClose();
+              disabled={checkingDesktop || isLaunchingDesktop || (isDesktop && !canUseNativeDesktop)}
+              onClick={async () => {
                 if (isDesktop) {
-                  onStartDesktopCapture(settings);
+                  setIsLaunchingDesktop(true);
+                  try {
+                    const started = await onStartDesktopCapture(settings);
+                    if (started !== false) {
+                      onClose();
+                    }
+                  } finally {
+                    setIsLaunchingDesktop(false);
+                  }
                 } else {
+                  onClose();
                   onStartWebRecording(settings);
                 }
               }}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-60"
             >
-              <Video className="w-3.5 h-3.5" />
+              {isLaunchingDesktop ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Video className="w-3.5 h-3.5" />
+              )}
               <span>
-                {isDesktop ? 'Vybrat oblast / okno / monitor' : 'Vybrat obrazovku a nahrávat'}
+                {isLaunchingDesktop
+                  ? 'Připravuji výběr…'
+                  : isDesktop
+                  ? 'Vybrat oblast / okno / monitor'
+                  : 'Vybrat obrazovku a nahrávat'}
               </span>
             </button>
           </div>

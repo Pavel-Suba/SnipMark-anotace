@@ -21,8 +21,10 @@ import {
 } from './services/captureService';
 import {
   discardDesktopVideo,
+  listenForDesktopVideoError,
   listenForDesktopVideoReady,
   startDesktopVideoCaptureSession,
+  takePendingDesktopVideo,
   WebRecorderLiveState,
   WebVideoRecorder,
 } from './services/videoService';
@@ -42,7 +44,6 @@ import DesktopCaptureActionPopup from './components/DesktopCaptureActionPopup';
 import DesktopScrollCaptureHud from './components/DesktopScrollCaptureHud';
 import DesktopVideoHud from './components/DesktopVideoHud';
 import DesktopVideoFxOverlay from './components/DesktopVideoFxOverlay';
-import DesktopVideoBorderOverlay from './components/DesktopVideoBorderOverlay';
 import VideoEditor from './components/VideoEditor';
 import {
   VideoRecordingDialog,
@@ -78,8 +79,7 @@ export default function App() {
     appMode === 'capture-action' ||
     appMode === 'capture-scroll' ||
     appMode === 'capture-video-hud' ||
-    appMode === 'capture-video-fx' ||
-    appMode === 'capture-video-border';
+    appMode === 'capture-video-fx';
 
   const [activeTab, setActiveTab] = useState<AppTab>('editor');
   const [sourceDataUrl, setSourceDataUrl] = useState<string>('');
@@ -125,6 +125,7 @@ export default function App() {
   const webRecorderRef = useRef<WebVideoRecorder | null>(null);
   const recordedVideoRef = useRef<RecordedVideoSession | null>(null);
   recordedVideoRef.current = recordedVideo;
+  const lastHandledDesktopVideoUrlRef = useRef<string | null>(null);
   const captureAbortRef = useRef<AbortController | null>(null);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
   const updateStateRef = useRef<UpdateState>(updateState);
@@ -314,14 +315,33 @@ export default function App() {
     });
   }, [isEmbedMode, isDesktopSubWindow, notify]);
 
-  // Příjem dokončeného nativního desktopového video záznamu z Rust backendu
+  // Příjem dokončeného nativního desktopového video záznamu z Rust backendu (včetně fallback vyzvednutí po probuzení okna)
   useEffect(() => {
     if (isEmbedMode || isDesktopSubWindow) return;
-    return listenForDesktopVideoReady((payload) => {
+
+    const applyReadyDesktopVideo = (payload: {
+      filePath: string;
+      streamUrl: string;
+      durationSec: number;
+      width: number;
+      height: number;
+      fps: number;
+      sizeBytes: number;
+      hasAudio: boolean;
+      title: string;
+    }) => {
+      if (!payload?.streamUrl) return;
+      if (lastHandledDesktopVideoUrlRef.current === payload.streamUrl) return;
+      lastHandledDesktopVideoUrlRef.current = payload.streamUrl;
+
       const prev = recordedVideoRef.current;
       if (prev?.source === 'web' && prev.videoUrl.startsWith('blob:')) {
         URL.revokeObjectURL(prev.videoUrl);
-      } else if (prev?.source === 'desktop' && prev.desktopFilePath) {
+      } else if (
+        prev?.source === 'desktop' &&
+        prev.desktopFilePath &&
+        prev.desktopFilePath !== payload.filePath
+      ) {
         void discardDesktopVideo(prev.desktopFilePath).catch(() => {});
       }
 
@@ -345,8 +365,44 @@ export default function App() {
         hasAudio: payload.hasAudio,
       });
       setActiveTab('video');
-      notify(`Video záznam dokončen (${payload.width}×${payload.height} · ${payload.fps} fps).`, 'success');
+      notify(
+        `Video záznam dokončen (${payload.width}×${payload.height} · ${payload.fps} fps).`,
+        'success'
+      );
+    };
+
+    const checkPendingVideo = () => {
+      if (!isTauriDesktop()) return;
+      void takePendingDesktopVideo()
+        .then((pending) => {
+          if (pending) {
+            applyReadyDesktopVideo(pending);
+          }
+        })
+        .catch(() => {});
+    };
+
+    const unlistenReady = listenForDesktopVideoReady(applyReadyDesktopVideo);
+    const unlistenError = listenForDesktopVideoError((msg) => {
+      notify(msg, 'error');
     });
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkPendingVideo();
+      }
+    };
+
+    checkPendingVideo();
+    window.addEventListener('focus', checkPendingVideo);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      unlistenReady();
+      unlistenError();
+      window.removeEventListener('focus', checkPendingVideo);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [isEmbedMode, isDesktopSubWindow, notify]);
 
   // Úklid běžícího webového záznamníku při zavření aplikace
@@ -361,9 +417,10 @@ export default function App() {
   }, []);
 
   const handleStartDesktopVideo = useCallback(
-    async (settings: VideoRecordingSettings) => {
+    async (settings: VideoRecordingSettings): Promise<boolean> => {
       try {
         await startDesktopVideoCaptureSession(settings);
+        return true;
       } catch (err) {
         notify(
           err instanceof Error
@@ -371,6 +428,7 @@ export default function App() {
             : 'Nepodařilo se spustit desktopový výběr pro nahrávání videa.',
           'error'
         );
+        return false;
       }
     },
     [notify]
@@ -729,10 +787,6 @@ export default function App() {
     return <DesktopVideoFxOverlay />;
   }
 
-  if (appMode === 'capture-video-border') {
-    return <DesktopVideoBorderOverlay />;
-  }
-
   if (isEmbedMode) {
     return (
       <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50">
@@ -991,7 +1045,7 @@ export default function App() {
         settings={videoSettings}
         onSettingsChange={setVideoSettings}
         onClose={() => setVideoDialogOpen(false)}
-        onStartDesktopCapture={(s) => void handleStartDesktopVideo(s)}
+        onStartDesktopCapture={handleStartDesktopVideo}
         onStartWebRecording={(s) => void handleStartWebVideo(s)}
       />
 

@@ -1286,12 +1286,27 @@ export async function discardDesktopVideo(filePath: string): Promise<void> {
   await invokeTauriVideo<void>('discard_desktop_video', { filePath });
 }
 
+export async function takePendingDesktopVideo(): Promise<DesktopVideoReadyPayload | null> {
+  if (!isTauriDesktop()) return null;
+  return invokeTauriVideo<DesktopVideoReadyPayload | null>('take_pending_desktop_video');
+}
+
 export function listenForDesktopVideoReady(
   onReady: (payload: DesktopVideoReadyPayload) => void
 ): () => void {
   return listenDesktopEvent<DesktopVideoReadyPayload>('snipmark://video-ready', (payload) => {
     if (payload?.streamUrl) {
       onReady(payload);
+    }
+  });
+}
+
+export function listenForDesktopVideoError(
+  onError: (message: string) => void
+): () => void {
+  return listenDesktopEvent<string>('snipmark://video-error', (payload) => {
+    if (typeof payload === 'string' && payload.trim()) {
+      onError(payload);
     }
   });
 }

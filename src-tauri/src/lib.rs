@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use video_capture::{
     check_desktop_ffmpeg_info, close_video_windows, discard_desktop_video_file,
     export_desktop_video_internal, get_current_video_status, handle_video_control_command,
-    start_video_recording_workflow, AppVideoState, DesktopFfmpegCheck, DesktopVideoExportRequest,
-    DesktopVideoExportResult, DesktopVideoStatus, VideoCaptureTarget, VideoControlCommand,
-    VideoRecordingSettings,
+    start_video_recording_workflow, take_pending_video_ready, AppVideoState, DesktopFfmpegCheck,
+    DesktopVideoExportRequest, DesktopVideoExportResult, DesktopVideoReadyPayload,
+    DesktopVideoStatus, VideoCaptureTarget, VideoControlCommand, VideoRecordingSettings,
 };
 use std::borrow::Cow;
 use std::fs;
@@ -430,8 +430,8 @@ fn start_capture_session_internal(
         let _ = w.hide();
     }
 
-    // Pauza na čisté překreslení plochy pod oknem SnipMark + volitelné zpoždění
-    thread::sleep(Duration::from_millis(240 + delay_ms));
+    // Krátká pauza na čisté skrytí okna SnipMark + volitelné zpoždění
+    thread::sleep(Duration::from_millis(120 + delay_ms));
 
     let raw_monitors =
         Monitor::all().map_err(|e| format!("Nepodařilo se načíst připojené monitory: {e}"))?;
@@ -1178,6 +1178,13 @@ async fn discard_desktop_video(file_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn take_pending_desktop_video(
+    app: AppHandle,
+) -> Result<Option<DesktopVideoReadyPayload>, String> {
+    Ok(take_pending_video_ready(&app))
+}
+
+#[tauri::command]
 async fn get_pending_capture_summary(
     state: State<'_, AppCaptureState>,
 ) -> Result<QuickActionSummary, String> {
@@ -1492,6 +1499,7 @@ pub fn run() {
             control_desktop_video,
             export_desktop_video,
             discard_desktop_video,
+            take_pending_desktop_video,
             get_pending_capture_summary,
             complete_capture_action,
             get_app_version,
