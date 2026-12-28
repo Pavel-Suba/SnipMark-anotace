@@ -201,11 +201,20 @@ pub struct VideoCaptureTarget {
     pub monitor: MonitorInfo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum DesktopCaptureBackend {
+    DdaGrab { output_idx: u32 },
+    GdiGrab,
+}
+
 struct ActiveVideoRecording {
     ffmpeg_path: PathBuf,
     temp_dir: PathBuf,
     target: VideoCaptureTarget,
     settings: VideoRecordingSettings,
+    capture_backend: DesktopCaptureBackend,
+    keep_fx_overlay_open: bool,
     mic_device: Option<String>,
     loopback_device: Option<String>,
     segments: Vec<PathBuf>,
@@ -815,8 +824,132 @@ fn spawn_windows_input_fx_watcher(app: AppHandle, stop_flag: Arc<AtomicBool>) {
 fn spawn_windows_input_fx_watcher(_app: AppHandle, _stop_flag: Arc<AtomicBool>) {}
 
 // =========================================================================
-// Spuštění FFmpeg segmentu (gdigrab + volitelný dshow zvuk)
+// Detekce a spuštění FFmpeg segmentu (primárně GPU ddagrab, fallback gdigrab)
 // =========================================================================
+
+#[cfg(target_os = "windows")]
+fn parse_ddagrab_dimensions(stderr_text: &str) -> Option<(u32, u32)> {
+    for line in stderr_text.lines() {
+        if let Some(idx) = line.find("with dimensions ") {
+            let rest = &line[idx + "with dimensions ".len()..];
+            let token = rest.split_whitespace().next()?;
+            let (w_str, h_str) = token.split_once('x')?;
+            let w = w_str.trim().parse::<u32>().ok()?;
+            let h = h_str.trim().parse::<u32>().ok()?;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn probe_ddagrab_graph(ffmpeg_path: &Path, graph: &str) -> Option<Option<(u32, u32)>> {
+    let output = new_silent_command(ffmpeg_path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "verbose",
+            "-f",
+            "lavfi",
+            "-i",
+            graph,
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    Some(parse_ddagrab_dimensions(&stderr_text))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_desktop_capture_backend(
+    ffmpeg_path: &Path,
+    target: &VideoCaptureTarget,
+) -> DesktopCaptureBackend {
+    let rel_x = target.x - target.monitor.x;
+    let rel_y = target.y - target.monitor.y;
+    let even_w = (target.width & !1).max(16);
+    let even_h = (target.height & !1).max(16);
+
+    // Pokud vybraná oblast přesahuje hranice jediného monitoru, použijeme kompatibilní gdigrab
+    if rel_x < 0
+        || rel_y < 0
+        || (rel_x as u32).saturating_add(even_w) > target.monitor.width
+        || (rel_y as u32).saturating_add(even_h) > target.monitor.height
+    {
+        return DesktopCaptureBackend::GdiGrab;
+    }
+
+    let rx = rel_x as u32;
+    let ry = rel_y as u32;
+
+    if target.monitor.is_primary {
+        let crop_graph = format!(
+            "ddagrab=output_idx=0:framerate=15:draw_mouse=1:dup_frames=1:offset_x={rx}:offset_y={ry}:video_size={even_w}x{even_h},hwdownload,format=bgra,format=yuv420p"
+        );
+        if let Some(parsed_dims) = probe_ddagrab_graph(ffmpeg_path, &crop_graph) {
+            if let Some((w, h)) = parsed_dims {
+                if w != target.monitor.width || h != target.monitor.height {
+                    return DesktopCaptureBackend::GdiGrab;
+                }
+            }
+            return DesktopCaptureBackend::DdaGrab { output_idx: 0 };
+        }
+        return DesktopCaptureBackend::GdiGrab;
+    }
+
+    // Sekundární monitor: použijeme ddagrab pouze tehdy, pokud má dané rozlišení jednoznačný DXGI výstup
+    let mut matching_indices: Vec<u32> = Vec::new();
+    for idx in 0u32..4u32 {
+        let probe_graph = format!(
+            "ddagrab=output_idx={idx}:framerate=15:draw_mouse=1:dup_frames=1,hwdownload,format=bgra,format=yuv420p"
+        );
+        match probe_ddagrab_graph(ffmpeg_path, &probe_graph) {
+            Some(Some((w, h))) => {
+                if w == target.monitor.width && h == target.monitor.height {
+                    matching_indices.push(idx);
+                }
+            }
+            Some(None) => {}
+            None => break,
+        }
+    }
+
+    if matching_indices.len() == 1 {
+        let candidate_idx = matching_indices[0];
+        let crop_graph = format!(
+            "ddagrab=output_idx={candidate_idx}:framerate=15:draw_mouse=1:dup_frames=1:offset_x={rx}:offset_y={ry}:video_size={even_w}x{even_h},hwdownload,format=bgra,format=yuv420p"
+        );
+        if probe_ddagrab_graph(ffmpeg_path, &crop_graph).is_some() {
+            return DesktopCaptureBackend::DdaGrab {
+                output_idx: candidate_idx,
+            };
+        }
+    }
+
+    DesktopCaptureBackend::GdiGrab
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_desktop_capture_backend(
+    _ffmpeg_path: &Path,
+    _target: &VideoCaptureTarget,
+) -> DesktopCaptureBackend {
+    DesktopCaptureBackend::GdiGrab
+}
 
 fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
     let seg_index = rec.segments.len();
@@ -828,25 +961,48 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
     let mut cmd = new_silent_command(&rec.ffmpeg_path);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
 
-    // Video vstup: nativní Windows gdigrab s přesnými souřadnicemi regionu/okna/monitoru
+    // Video vstup: primárně GPU Desktop Duplication (ddagrab), jinak optimalizovaný gdigrab
     #[cfg(target_os = "windows")]
     {
-        cmd.args([
-            "-f",
-            "gdigrab",
-            "-framerate",
-            &fps.to_string(),
-            "-offset_x",
-            &rec.target.x.to_string(),
-            "-offset_y",
-            &rec.target.y.to_string(),
-            "-video_size",
-            &format!("{even_w}x{even_h}"),
-            "-draw_mouse",
-            "1",
-            "-i",
-            "desktop",
-        ]);
+        match rec.capture_backend {
+            DesktopCaptureBackend::DdaGrab { output_idx } => {
+                let rel_x = (rec.target.x - rec.target.monitor.x).max(0);
+                let rel_y = (rec.target.y - rec.target.monitor.y).max(0);
+                let dda_graph = format!(
+                    "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:dup_frames=1:offset_x={rel_x}:offset_y={rel_y}:video_size={even_w}x{even_h},hwdownload,format=bgra,format=yuv420p"
+                );
+                cmd.args([
+                    "-thread_queue_size",
+                    "1024",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &dda_graph,
+                ]);
+            }
+            DesktopCaptureBackend::GdiGrab => {
+                cmd.args([
+                    "-thread_queue_size",
+                    "1024",
+                    "-f",
+                    "gdigrab",
+                    "-rtbufsize",
+                    "256M",
+                    "-framerate",
+                    &fps.to_string(),
+                    "-offset_x",
+                    &rec.target.x.to_string(),
+                    "-offset_y",
+                    &rec.target.y.to_string(),
+                    "-video_size",
+                    &format!("{even_w}x{even_h}"),
+                    "-draw_mouse",
+                    "1",
+                    "-i",
+                    "desktop",
+                ]);
+            }
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -869,35 +1025,58 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
     }
 
     for dev in &audio_inputs {
-        cmd.args(["-f", "dshow", "-i", &format!("audio={dev}")]);
+        cmd.args([
+            "-thread_queue_size",
+            "1024",
+            "-f",
+            "dshow",
+            "-rtbufsize",
+            "256M",
+            "-i",
+            &format!("audio={dev}"),
+        ]);
     }
 
     if audio_inputs.len() == 2 {
         cmd.args([
             "-filter_complex",
-            "[1:a][2:a]amix=inputs=2:duration=longest[aout]",
+            "[1:a]aresample=async=1:first_pts=0[a1];[2:a]aresample=async=1:first_pts=0[a2];[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0[aout]",
             "-map",
             "0:v:0",
             "-map",
             "[aout]",
         ]);
     } else if audio_inputs.len() == 1 {
-        cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-af",
+            "aresample=async=1:first_pts=0",
+        ]);
+    } else {
+        cmd.args(["-map", "0:v:0", "-an"]);
     }
 
+    let fps_str = fps.to_string();
     cmd.args([
         "-c:v",
         "libx264",
         "-preset",
         "ultrafast",
-        "-tune",
-        "zerolatency",
         "-crf",
         "21",
         "-pix_fmt",
         "yuv420p",
+        "-fps_mode",
+        "cfr",
         "-r",
-        &fps.to_string(),
+        &fps_str,
+        "-g",
+        &fps_str,
+        "-movflags",
+        "+faststart",
     ]);
 
     if !audio_inputs.is_empty() {
@@ -1030,11 +1209,15 @@ pub fn start_video_recording_workflow(
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let ffmpeg_for_probe = ffmpeg_path.clone();
+    let target_for_probe = target.clone();
     let active_arc = Arc::new(Mutex::new(ActiveVideoRecording {
         ffmpeg_path,
         temp_dir,
         target: target.clone(),
         settings: settings.clone(),
+        capture_backend: DesktopCaptureBackend::GdiGrab,
+        keep_fx_overlay_open: false,
         mic_device,
         loopback_device,
         segments: Vec::new(),
@@ -1057,18 +1240,16 @@ pub fn start_video_recording_workflow(
 
     emit_video_status(&app, &initial_status);
 
-    // Otevřeme FX vrstvu (pokud jsou zapnuté efekty) a ovládací HUD (vyloučený ze záznamu)
-    let need_fx_overlay = settings.highlight_clicks
-        || settings.show_keystrokes
-        || settings.enable_webcam_pip
-        || settings.enable_live_annotations;
-    if need_fx_overlay {
-        let _ = open_video_fx_overlay_window(&app, &target.monitor);
-    }
+    // Otevřeme ovládací HUD (vyloučený ze záznamu); FX vrstvu otevřeme až podle dostupného GPU backendu
     open_video_hud_window(&app, &target.monitor)?;
 
     let app_clone = app.clone();
     thread::spawn(move || {
+        // Sonda ddagrab běží souběžně s odpočtem, aby nezpozdila start záznamu
+        let probe_handle = thread::spawn(move || {
+            detect_desktop_capture_backend(&ffmpeg_for_probe, &target_for_probe)
+        });
+
         // 1. Odpočet před začátkem
         let countdown = settings.countdown_seconds;
         if countdown > 0 {
@@ -1099,11 +1280,33 @@ pub fn start_video_recording_workflow(
             return;
         }
 
-        // 2. Spuštění FFmpeg nahrávání + globálního FX watcher vlákna
-        if settings.highlight_clicks || settings.show_keystrokes {
-            spawn_windows_input_fx_watcher(app_clone.clone(), stop_flag.clone());
+        let detected_backend = probe_handle
+            .join()
+            .unwrap_or(DesktopCaptureBackend::GdiGrab);
+
+        if stop_flag.load(Ordering::Relaxed) {
+            return;
         }
 
+        // V režimu ddagrab (GPU) mohou kliknutí i klávesy běžet plynule (overlay v klidu nespouští rAF).
+        // V nouzovém gdigrab režimu pasivní celoobrazovkové průhledné okno neotevíráme,
+        // aby CAPTUREBLT nesrážel záznam na ~3 fps (Kreslit ho otevře až na vyžádání).
+        let passive_fx_requested = settings.highlight_clicks || settings.show_keystrokes;
+        let open_fx_now = match detected_backend {
+            DesktopCaptureBackend::DdaGrab { .. } => {
+                passive_fx_requested || settings.enable_webcam_pip
+            }
+            DesktopCaptureBackend::GdiGrab => settings.enable_webcam_pip,
+        };
+
+        if open_fx_now {
+            let _ = open_video_fx_overlay_window(&app_clone, &target.monitor);
+            if passive_fx_requested {
+                spawn_windows_input_fx_watcher(app_clone.clone(), stop_flag.clone());
+            }
+        }
+
+        // 2. Spuštění FFmpeg nahrávání
         {
             let Ok(mut rec) = active_arc.lock() else {
                 return;
@@ -1111,6 +1314,8 @@ pub fn start_video_recording_workflow(
             if rec.cancelled {
                 return;
             }
+            rec.capture_backend = detected_backend;
+            rec.keep_fx_overlay_open = open_fx_now;
             if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
                 rec.status.phase = "error".to_string();
                 rec.status.message = Some(err);
@@ -1187,20 +1392,52 @@ pub fn handle_video_control_command(
 
     match cmd {
         VideoControlCommand::ToggleLiveDraw => {
-            let next_draw = {
+            let (next_draw, monitor, keep_fx, session_stop_flag) = {
                 let mut rec = active_arc
                     .lock()
                     .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
                 rec.status.live_draw_mode = !rec.status.live_draw_mode;
                 let st = rec.status.clone();
+                let mon = rec.target.monitor.clone();
+                let keep = rec.keep_fx_overlay_open;
+                let flag = rec.stop_flag.clone();
                 drop(rec);
                 emit_video_status(app, &st);
-                st.live_draw_mode
+                (st.live_draw_mode, mon, keep, flag)
             };
-            if let Some(fx_win) = app.get_webview_window("capture-video-fx") {
-                let _ = fx_win.set_ignore_cursor_events(!next_draw);
-                if next_draw {
+
+            if next_draw {
+                if app.get_webview_window("capture-video-fx").is_none() {
+                    let _ = open_video_fx_overlay_window(app, &monitor);
+                }
+                if let Some(fx_win) = app.get_webview_window("capture-video-fx") {
+                    let _ = fx_win.set_ignore_cursor_events(false);
                     let _ = fx_win.set_focus();
+                }
+            } else {
+                if let Some(fx_win) = app.get_webview_window("capture-video-fx") {
+                    let _ = fx_win.set_ignore_cursor_events(true);
+                }
+                if !keep_fx {
+                    // Po dokončení vyblednutí tahů (cca 3 s) zavřeme dočasné FX okno, aby nezatěžovalo GDI/DWM
+                    let app_clone = app.clone();
+                    let active_clone = active_arc.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(3100));
+                        if session_stop_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let should_close = active_clone
+                            .lock()
+                            .map(|r| !r.status.live_draw_mode && !r.keep_fx_overlay_open)
+                            .unwrap_or(false);
+                        if should_close {
+                            if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
+                                let _ = fx_win.hide();
+                                let _ = fx_win.close();
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -1577,6 +1814,7 @@ pub fn export_desktop_video_internal(
                 cmd.args(["-c:a", "libopus", "-b:a", "96k"]);
             }
         } else {
+            let export_fps = req.fps.clamp(6, 60).to_string();
             cmd.args([
                 "-c:v",
                 "libx264",
@@ -1586,6 +1824,12 @@ pub fn export_desktop_video_internal(
                 "22",
                 "-pix_fmt",
                 "yuv420p",
+                "-fps_mode",
+                "cfr",
+                "-r",
+                &export_fps,
+                "-g",
+                &export_fps,
                 "-movflags",
                 "+faststart",
             ]);

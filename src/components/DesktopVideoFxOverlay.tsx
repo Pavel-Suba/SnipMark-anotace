@@ -48,6 +48,8 @@ export default function DesktopVideoFxOverlay() {
   const strokesRef = useRef<LocalStroke[]>([]);
   const activeStrokeIdRef = useRef<number | null>(null);
   const nextStrokeIdRef = useRef(1);
+  const rafIdRef = useRef<number>(0);
+  const scheduleRenderRef = useRef<() => void>(() => {});
   const statusRef = useRef<DesktopVideoStatus | null>(null);
   statusRef.current = status;
 
@@ -91,11 +93,13 @@ export default function DesktopVideoFxOverlay() {
           button: ev.button ?? 'left',
           createdAt: performance.now(),
         });
+        scheduleRenderRef.current();
       } else if (ev.kind === 'key' && cur.showKeystrokes && ev.label) {
         keyBadgeRef.current = {
           label: ev.label,
           createdAt: performance.now(),
         };
+        scheduleRenderRef.current();
       }
     });
 
@@ -149,13 +153,23 @@ export default function DesktopVideoFxOverlay() {
     return () => window.removeEventListener('keydown', onKey);
   }, [status?.liveDrawMode]);
 
-  // 60fps animační smyčka pro kliknutí, klávesové štítky a vybledávající kreslení
+  // On-demand animační smyčka: běží pouze po dobu aktivního kliku, klávesy nebo tahu (0 % zátěž v klidu)
   useEffect(() => {
-    let rafId = 0;
-
     const render = () => {
+      rafIdRef.current = 0;
       const canvas = canvasRef.current;
       const cur = statusRef.current;
+      const now = performance.now();
+
+      // Vyčištění doznělých efektů
+      strokesRef.current = strokesRef.current.filter(
+        (s) => s.finishedAt === null || now - s.finishedAt < 2900
+      );
+      ripplesRef.current = ripplesRef.current.filter((r) => now - r.createdAt < 650);
+      if (keyBadgeRef.current && now - keyBadgeRef.current.createdAt >= 1700) {
+        keyBadgeRef.current = null;
+      }
+
       if (canvas) {
         const vw = window.innerWidth || 1;
         const vh = window.innerHeight || 1;
@@ -166,12 +180,8 @@ export default function DesktopVideoFxOverlay() {
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.clearRect(0, 0, vw, vh);
-          const now = performance.now();
 
           // 1. Dočasné živé kreslení
-          strokesRef.current = strokesRef.current.filter(
-            (s) => s.finishedAt === null || now - s.finishedAt < 2900
-          );
           for (const s of strokesRef.current) {
             if (s.points.length < 2) continue;
             let alpha = 1;
@@ -222,7 +232,6 @@ export default function DesktopVideoFxOverlay() {
           }
 
           // 2. Pulzující kruhy při kliknutí myší
-          ripplesRef.current = ripplesRef.current.filter((r) => now - r.createdAt < 650);
           for (const r of ripplesRef.current) {
             const p = Math.min(1, (now - r.createdAt) / 650);
             const radius = 10 + p * 28;
@@ -243,7 +252,7 @@ export default function DesktopVideoFxOverlay() {
 
           // 3. Štítek stisknuté klávesy uprostřed dole v nahrávané oblasti
           const badge = keyBadgeRef.current;
-          if (badge && now - badge.createdAt < 1700 && cur) {
+          if (badge && cur) {
             const age = now - badge.createdAt;
             const alpha = age > 1200 ? Math.max(0, 1 - (age - 1200) / 500) : 1;
             const monW = Math.max(1, cur.monitorWidth || vw);
@@ -278,11 +287,31 @@ export default function DesktopVideoFxOverlay() {
           }
         }
       }
-      rafId = requestAnimationFrame(render);
+
+      const hasActiveFx =
+        strokesRef.current.length > 0 ||
+        ripplesRef.current.length > 0 ||
+        keyBadgeRef.current !== null;
+      if (hasActiveFx) {
+        rafIdRef.current = requestAnimationFrame(render);
+      }
     };
 
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+    const scheduleRender = () => {
+      if (rafIdRef.current === 0) {
+        rafIdRef.current = requestAnimationFrame(render);
+      }
+    };
+
+    scheduleRenderRef.current = scheduleRender;
+
+    return () => {
+      if (rafIdRef.current !== 0) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
+      scheduleRenderRef.current = () => {};
+    };
   }, []);
 
   // Výpočet pozice webkamery uvnitř vybrané nahrávané oblasti
@@ -328,6 +357,7 @@ export default function DesktopVideoFxOverlay() {
             points: [{ x: e.clientX, y: e.clientY }],
             finishedAt: null,
           });
+          scheduleRenderRef.current();
         }}
         onPointerMove={(e) => {
           if (!status?.liveDrawMode || activeStrokeIdRef.current === null) return;
@@ -340,12 +370,14 @@ export default function DesktopVideoFxOverlay() {
           } else {
             s.points[1] = { x: e.clientX, y: e.clientY };
           }
+          scheduleRenderRef.current();
         }}
         onPointerUp={() => {
           if (activeStrokeIdRef.current === null) return;
           const s = strokesRef.current.find((item) => item.id === activeStrokeIdRef.current);
           if (s) s.finishedAt = performance.now();
           activeStrokeIdRef.current = null;
+          scheduleRenderRef.current();
         }}
         className={`fixed inset-0 w-full h-full ${
           status?.liveDrawMode ? 'cursor-crosshair pointer-events-auto' : 'pointer-events-none'
