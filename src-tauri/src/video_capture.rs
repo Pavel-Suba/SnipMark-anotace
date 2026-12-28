@@ -617,7 +617,7 @@ fn register_video_for_playback(app: &AppHandle, file_path: PathBuf) -> Result<St
 // =========================================================================
 
 pub fn close_video_windows(app: &AppHandle) {
-    for label in ["capture-video-hud", "capture-video-fx"] {
+    for label in ["capture-video-hud", "capture-video-fx", "capture-video-border"] {
         if let Some(win) = app.get_webview_window(label) {
             let _ = win.hide();
             let _ = win.close();
@@ -686,6 +686,37 @@ fn open_video_fx_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Resul
     .map_err(|e| format!("Nepodařilo se otevřít průhlednou FX vrstvu videa: {e}"))?;
 
     // Vrstva je ve výchozím stavu kliknutím průchozí (uživatel normálně ovládá aplikace pod ní)
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
+    let _ = win.set_size(PhysicalSize::new(monitor.width, monitor.height));
+    let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
+    let _ = win.show();
+    Ok(())
+}
+
+fn open_video_border_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("capture-video-border") {
+        let _ = existing.close();
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        "capture-video-border",
+        WebviewUrl::App("index.html?mode=capture-video-border".into()),
+    )
+    .title("SnipMark — Rámeček záznamu")
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("Nepodařilo se otevřít rámeček snímané oblasti: {e}"))?;
+
+    // Rámeček je vyloučený ze záznamu (WDA_EXCLUDEFROMCAPTURE) a vždy kliknutím průchozí
+    let _ = win.set_content_protected(true);
     let _ = win.set_ignore_cursor_events(true);
     let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
     let _ = win.set_size(PhysicalSize::new(monitor.width, monitor.height));
@@ -1240,8 +1271,9 @@ pub fn start_video_recording_workflow(
 
     emit_video_status(&app, &initial_status);
 
-    // Otevřeme ovládací HUD (vyloučený ze záznamu); FX vrstvu otevřeme až podle dostupného GPU backendu
+    // Otevřeme ovládací HUD a jemný rámeček snímané oblasti (obojí vyloučeno ze záznamu); FX vrstvu otevřeme až podle dostupného GPU backendu
     open_video_hud_window(&app, &target.monitor)?;
+    let _ = open_video_border_window(&app, &target.monitor);
 
     let app_clone = app.clone();
     thread::spawn(move || {

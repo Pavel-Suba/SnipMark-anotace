@@ -42,6 +42,7 @@ import DesktopCaptureActionPopup from './components/DesktopCaptureActionPopup';
 import DesktopScrollCaptureHud from './components/DesktopScrollCaptureHud';
 import DesktopVideoHud from './components/DesktopVideoHud';
 import DesktopVideoFxOverlay from './components/DesktopVideoFxOverlay';
+import DesktopVideoBorderOverlay from './components/DesktopVideoBorderOverlay';
 import VideoEditor from './components/VideoEditor';
 import {
   VideoRecordingDialog,
@@ -77,7 +78,8 @@ export default function App() {
     appMode === 'capture-action' ||
     appMode === 'capture-scroll' ||
     appMode === 'capture-video-hud' ||
-    appMode === 'capture-video-fx';
+    appMode === 'capture-video-fx' ||
+    appMode === 'capture-video-border';
 
   const [activeTab, setActiveTab] = useState<AppTab>('editor');
   const [sourceDataUrl, setSourceDataUrl] = useState<string>('');
@@ -725,6 +727,10 @@ export default function App() {
 
   if (appMode === 'capture-video-fx') {
     return <DesktopVideoFxOverlay />;
+  }
+
+  if (appMode === 'capture-video-border') {
+    return <DesktopVideoBorderOverlay />;
   }
 
   if (isEmbedMode) {
