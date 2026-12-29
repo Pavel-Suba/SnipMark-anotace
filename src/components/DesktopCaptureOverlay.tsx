@@ -509,8 +509,8 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
     };
   }, [dragRect, initData]);
 
-  const isToolbarVisibleHere =
-    !isDragging && (initData ? activeMonitorId === initData.monitor.id : true);
+  const isActiveMonitor = initData ? activeMonitorId === initData.monitor.id : true;
+  const isToolbarVisibleHere = !isDragging && isActiveMonitor;
 
   return (
     <div
@@ -520,7 +520,7 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
       onPointerDown={handleSurfacePointerDown}
       onPointerMove={handleSurfacePointerMove}
       onPointerUp={handleSurfacePointerUp}
-      className={`fixed inset-0 w-screen h-screen overflow-hidden select-none bg-slate-950 ${
+      className={`fixed inset-0 overflow-hidden select-none bg-slate-950 ${
         mode === 'region'
           ? 'cursor-crosshair'
           : mode === 'window'
@@ -591,10 +591,10 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
         <div className="fixed inset-0 bg-slate-950/42 pointer-events-none" />
       )}
 
-      {/* Režim Celý monitor — orámování a potvrzovací výzva */}
-      {mode === 'monitor' && initData && (
+      {/* Režim Celý monitor — symetrické orámování jen na aktivním (vybíraném) monitoru */}
+      {mode === 'monitor' && initData && isActiveMonitor && (
         <div
-          className={`fixed inset-0 border-4 pointer-events-none flex items-center justify-center ${
+          className={`fixed inset-0 box-border border-4 pointer-events-none flex items-center justify-center ${
             videoModeEnabled ? 'border-rose-500/90' : 'border-blue-500/90'
           }`}
         >

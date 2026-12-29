@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
 };
 
 use crate::{close_all_capture_overlays, restore_main_window, MonitorInfo};
@@ -1246,10 +1246,7 @@ fn open_video_fx_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Resul
 
     // Vrstva je ve výchozím stavu kliknutím průchozí (uživatel normálně ovládá aplikace pod ní)
     let _ = win.set_ignore_cursor_events(true);
-    let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
-    let _ = win.set_size(PhysicalSize::new(monitor.width, monitor.height));
-    let _ = win.set_position(PhysicalPosition::new(monitor.x, monitor.y));
-    let _ = win.show();
+    crate::position_fullscreen_overlay_window(&win, monitor);
     Ok(())
 }
 
@@ -1555,8 +1552,6 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                 // Audio vstupy při ddagrab -filter_complex mají indexy 0 (a případně 1)
                 for dev in &audio_inputs {
                     cmd.args([
-                        "-thread_queue_size",
-                        "128",
                         "-f",
                         "dshow",
                         "-rtbufsize",
@@ -1613,8 +1608,6 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
 
                 for dev in &audio_inputs {
                     cmd.args([
-                        "-thread_queue_size",
-                        "128",
                         "-f",
                         "dshow",
                         "-rtbufsize",
@@ -2435,7 +2428,17 @@ pub fn start_video_recording_workflow(
                     let _ = fs::remove_file(failed_seg.path);
                 }
 
-                let next_plan = if rec.video_encoder != DesktopVideoEncoder::Libx264 {
+                let stderr_msg_now = read_ffmpeg_stderr_summary(&rec.last_ffmpeg_stderr);
+                let stderr_lower = stderr_msg_now.to_lowercase();
+                let is_audio_input_error = (rec.status.mic_enabled || rec.status.system_audio_enabled)
+                    && (stderr_lower.contains("audio=")
+                        || stderr_lower.contains("dshow")
+                        || stderr_lower.contains("could not run graph"));
+
+                let next_plan = if is_audio_input_error {
+                    // Chyba zvukového vstupu nesouvisí s GPU kodérem ani ddagrab — neotravujeme cache video backendu
+                    false
+                } else if rec.video_encoder != DesktopVideoEncoder::Libx264 {
                     // 1) Nejprve ověříme, zda neselhal samotný GPU kodér (např. NVENC na jiném GPU než displej)
                     rec.video_encoder = DesktopVideoEncoder::Libx264;
                     cache_video_encoder(&app_clone, DesktopVideoEncoder::Libx264);
@@ -2478,7 +2481,11 @@ pub fn start_video_recording_workflow(
                         fatal_fallback_error = Some((rec.status.clone(), err));
                     }
                 } else {
-                    let stderr_msg = read_ffmpeg_stderr_summary(&rec.last_ffmpeg_stderr);
+                    let stderr_msg = if stderr_msg_now.is_empty() {
+                        read_ffmpeg_stderr_summary(&rec.last_ffmpeg_stderr)
+                    } else {
+                        stderr_msg_now
+                    };
                     let err = if stderr_msg.is_empty() {
                         "Záznam videa se nepodařilo spustit (FFmpeg skončil s chybou).".to_string()
                     } else {

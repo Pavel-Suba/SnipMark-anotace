@@ -93,10 +93,10 @@ export default function DesktopVideoHud() {
         />
 
         {isError ? (
-          <div className="flex items-center gap-2 min-w-0 pointer-events-none">
+          <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
             <span
-              className="text-xs font-medium text-rose-100 truncate"
+              className="text-xs font-medium text-rose-100 truncate select-text"
               title={status?.message || 'Nahrávání selhalo'}
             >
               {status?.message || 'Nahrávání selhalo'}

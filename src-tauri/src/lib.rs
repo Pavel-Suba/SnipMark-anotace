@@ -400,6 +400,66 @@ pub(crate) fn finalize_and_show_action_popup(
     open_quick_action_popup(app, target_monitor.as_ref(), has_notice)
 }
 
+#[cfg(target_os = "windows")]
+fn snap_borderless_window_to_monitor(win: &tauri::WebviewWindow, m: &MonitorInfo) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_CLIENTEDGE,
+        WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_POPUP, WS_THICKFRAME,
+    };
+
+    if let Ok(raw_hwnd) = win.hwnd() {
+        let hwnd = raw_hwnd.0 as HWND;
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let clean_style =
+                (style & !(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME)) | WS_POPUP;
+            if clean_style != style {
+                SetWindowLongW(hwnd, GWL_STYLE, clean_style as i32);
+            }
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let clean_ex =
+                ex_style & !(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE);
+            if clean_ex != ex_style {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, clean_ex as i32);
+            }
+
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                m.x,
+                m.y,
+                m.width as i32,
+                m.height as i32,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn snap_borderless_window_to_monitor(_win: &tauri::WebviewWindow, _m: &MonitorInfo) {}
+
+pub(crate) fn position_fullscreen_overlay_window(win: &tauri::WebviewWindow, m: &MonitorInfo) {
+    // Nejprve fyzická pozice, pak fyzická velikost + odstranění případného Win32 neviditelného DWM rámečku
+    let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
+    let _ = win.set_size(PhysicalSize::new(m.width, m.height));
+    snap_borderless_window_to_monitor(win, m);
+    let _ = win.show();
+    // Po zobrazení (po případném WM_DPICHANGED mezi monitory) znovu zarovnáme na přesné fyzické hranice
+    snap_borderless_window_to_monitor(win, m);
+    let _ = win.set_size(PhysicalSize::new(m.width, m.height));
+    if let (Ok(outer), Ok(inner)) = (win.outer_position(), win.inner_position()) {
+        let dx = inner.x - outer.x;
+        let dy = inner.y - outer.y;
+        let _ = win.set_position(PhysicalPosition::new(m.x - dx, m.y - dy));
+    } else {
+        let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
+    }
+}
+
 fn start_capture_session_internal(
     app: &AppHandle,
     delay_ms: u64,
@@ -562,17 +622,14 @@ fn start_capture_session_internal(
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
             .title("SnipMark Overlay")
             .decorations(false)
+            .shadow(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
             .visible(false);
 
         if let Ok(win) = builder.build() {
-            // Nejprve fyzická pozice, pak fyzická velikost (řeší rozdílné DPI mezi monitory na Windows)
-            let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
-            let _ = win.set_size(PhysicalSize::new(m.width, m.height));
-            let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
-            let _ = win.show();
+            position_fullscreen_overlay_window(&win, m);
             if m.is_primary || primary_win.is_none() {
                 primary_win = Some(win);
             }
