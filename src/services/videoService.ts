@@ -64,6 +64,8 @@ export interface DesktopVideoExportRequest {
   muteAudio: boolean;
   blurRegions: VideoBlurRegion[];
   suggestedName: string;
+  width?: number;
+  height?: number;
 }
 
 export interface DesktopVideoExportResult {
@@ -84,6 +86,41 @@ async function invokeTauriVideo<T>(cmd: string, args?: Record<string, unknown>):
     throw new Error('Desktopové Tauri rozhraní není dostupné.');
   }
   return api.core.invoke<T>(cmd, args);
+}
+
+/**
+ * Spustí časovač s konstantní frekvencí přes Web Worker, aby Chrome/Edge při přepnutí
+ * do jiného okna nebo záložky neomezil snímkování na 1 FPS.
+ */
+function createUnthrottledInterval(callback: () => void, intervalMs: number): () => void {
+  const safeMs = Math.max(10, Math.round(intervalMs));
+  if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+    try {
+      const workerCode = `let id=null;self.onmessage=(e)=>{if(e.data==='stop'){if(id!==null)clearInterval(id);id=null;}else{if(id!==null)clearInterval(id);id=setInterval(()=>self.postMessage(0),e.data);}};`;
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const blobUrl = URL.createObjectURL(blob);
+      const worker = new Worker(blobUrl);
+      worker.onmessage = () => {
+        callback();
+      };
+      worker.postMessage(safeMs);
+      return () => {
+        try {
+          worker.postMessage('stop');
+          worker.terminate();
+        } catch {
+          // Ignore worker shutdown errors
+        }
+        URL.revokeObjectURL(blobUrl);
+      };
+    } catch {
+      // Fallback na standardní interval při přísném CSP
+    }
+  }
+  const timerId = window.setInterval(callback, safeMs);
+  return () => {
+    window.clearInterval(timerId);
+  };
 }
 
 export function formatDuration(seconds: number): string {
@@ -201,7 +238,11 @@ export function applyVideoBlurRegions(
       off.width = smallW;
       off.height = smallH;
       const offCtx = off.getContext('2d');
-      if (!offCtx) continue;
+      if (!offCtx) {
+        off.width = 0;
+        off.height = 0;
+        continue;
+      }
 
       offCtx.imageSmoothingEnabled = true;
       offCtx.drawImage(sourceCanvasOrVideo, rx, ry, rw, rh, 0, 0, smallW, smallH);
@@ -213,6 +254,8 @@ export function applyVideoBlurRegions(
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(off, 0, 0, smallW, smallH, rx, ry, rw, rh);
       ctx.restore();
+      off.width = 0;
+      off.height = 0;
     } else {
       // Čisté Gaussian rozmazání s oříznutím uvnitř obdélníku (žádné přetékání okrajů)
       const pad = Math.min(40, Math.max(12, Math.round(region.blurRadius * 2)));
@@ -225,7 +268,11 @@ export function applyVideoBlurRegions(
       off.width = sw;
       off.height = sh;
       const offCtx = off.getContext('2d');
-      if (!offCtx) continue;
+      if (!offCtx) {
+        off.width = 0;
+        off.height = 0;
+        continue;
+      }
 
       offCtx.filter = `blur(${Math.max(4, Math.round(region.blurRadius))}px)`;
       offCtx.drawImage(sourceCanvasOrVideo, sx, sy, sw, sh, 0, 0, sw, sh);
@@ -236,6 +283,8 @@ export function applyVideoBlurRegions(
       ctx.clip();
       ctx.drawImage(off, rx - sx, ry - sy, rw, rh, rx, ry, rw, rh);
       ctx.restore();
+      off.width = 0;
+      off.height = 0;
     }
   }
 }
@@ -435,77 +484,89 @@ export async function exportWebVideo(options: {
     }
   };
 
-  await seekVideoTo(video, safeStart);
-  onProgress?.(4, 'Vykresluji upravené video…');
+  try {
+    await seekVideoTo(video, safeStart);
+    onProgress?.(4, 'Vykresluji upravené video…');
 
-  const stopPromise = new Promise<Blob>((resolve, reject) => {
-    recorder.onstop = () => {
-      resolve(new Blob(recordedChunks, { type: mimeType }));
-    };
-    recorder.onerror = () => reject(new Error('Chyba při kódování exportovaného videa.'));
-  });
+    const stopPromise = new Promise<Blob>((resolve, reject) => {
+      recorder.onstop = () => {
+        resolve(new Blob(recordedChunks, { type: mimeType }));
+      };
+      recorder.onerror = () => reject(new Error('Chyba při kódování exportovaného videa.'));
+    });
 
-  recorder.start(250);
-  await video.play();
+    recorder.start(250);
+    await video.play();
 
-  await new Promise<void>((resolve, reject) => {
-    let rafId = 0;
-    const frameIntervalMs = 1000 / targetFps;
-    let lastDraw = 0;
+    await new Promise<void>((resolve, reject) => {
+      const frameIntervalMs = Math.max(12, Math.round(1000 / targetFps));
+      let settled = false;
 
-    const cleanup = () => {
-      cancelAnimationFrame(rafId);
-      video.pause();
-    };
+      const drawStep = () => {
+        if (settled) return;
+        if (signal?.aborted) {
+          settled = true;
+          stopTick();
+          video.pause();
+          reject(new Error('Export byl zrušen.'));
+          return;
+        }
 
-    const tick = (now: number) => {
-      if (signal?.aborted) {
-        cleanup();
-        reject(new Error('Export byl zrušen.'));
-        return;
-      }
-
-      if (now - lastDraw >= frameIntervalMs * 0.85) {
-        lastDraw = now;
         ctx.drawImage(video, 0, 0, outW, outH);
         if (hasBlur) {
           applyVideoBlurRegions(ctx, canvas, outW, outH, video.currentTime, blurRegions);
         }
+
+        const pct = Math.min(
+          98,
+          Math.max(4, Math.round(((video.currentTime - safeStart) / Math.max(0.1, clipDuration)) * 94 + 4))
+        );
+        onProgress?.(pct, 'Vykresluji upravené video…');
+
+        if (video.ended || video.currentTime >= safeEnd) {
+          settled = true;
+          stopTick();
+          video.pause();
+          resolve();
+        }
+      };
+
+      const stopTick = createUnthrottledInterval(drawStep, frameIntervalMs);
+      video.onended = () => {
+        if (!settled) {
+          settled = true;
+          stopTick();
+          resolve();
+        }
+      };
+      drawStep();
+    });
+
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+    const outBlob = await stopPromise;
+
+    onProgress?.(100, 'Hotovo');
+    const actualExt = mimeType.includes('mp4') ? 'mp4' : 'webm';
+    return { blob: outBlob, extension: actualExt, mimeType };
+  } finally {
+    video.pause();
+    video.onended = null;
+    if (recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore stop errors on cleanup
       }
-
-      const pct = Math.min(
-        98,
-        Math.max(4, Math.round(((video.currentTime - safeStart) / Math.max(0.1, clipDuration)) * 94 + 4))
-      );
-      onProgress?.(pct, 'Vykresluji upravené video…');
-
-      if (video.ended || video.currentTime >= safeEnd) {
-        cleanup();
-        resolve();
-        return;
-      }
-
-      rafId = requestAnimationFrame(tick);
-    };
-
-    rafId = requestAnimationFrame(tick);
-  });
-
-  if (recorder.state !== 'inactive') {
-    recorder.stop();
+    }
+    combinedTracks.forEach((t) => t.stop());
+    if (audioCtx) {
+      await audioCtx.close().catch(() => {});
+    }
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  const outBlob = await stopPromise;
-
-  combinedTracks.forEach((t) => t.stop());
-  if (audioCtx) {
-    await audioCtx.close().catch(() => {});
-  }
-  canvas.width = 0;
-  canvas.height = 0;
-
-  onProgress?.(100, 'Hotovo');
-  const actualExt = mimeType.includes('mp4') ? 'mp4' : 'webm';
-  return { blob: outBlob, extension: actualExt, mimeType };
 }
 
 function seekVideoTo(video: HTMLVideoElement, timeSec: number): Promise<void> {
@@ -548,7 +609,7 @@ export class WebVideoRecorder {
   private chunks: Blob[] = [];
   private mimeType = 'video/webm';
 
-  private drawTimerId: number | null = null;
+  private stopDrawTimer: (() => void) | null = null;
   private statusTimerId: number | null = null;
   private countdownTimerId: number | null = null;
 
@@ -607,7 +668,7 @@ export class WebVideoRecorder {
     // 1. Získání obrazovky (+ volitelného systémového zvuku)
     this.displayStream = await navigator.mediaDevices.getDisplayMedia({
       video: {
-        frameRate: { ideal: this.settings.fps, max: this.settings.fps },
+        frameRate: { ideal: this.settings.fps, max: Math.max(30, this.settings.fps) },
         width: { ideal: 1920 },
         height: { ideal: 1080 },
       },
@@ -708,22 +769,36 @@ export class WebVideoRecorder {
   }
 
   private async beginActualRecording(width: number, height: number): Promise<void> {
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Nelze inicializovat kompoziční plátno pro nahrávání.');
-    }
-    this.compositeCanvas = canvas;
-
     // Směšování zvuku přes AudioContext (umožňuje živé zapínání/vypínání mikrofonu i systémového zvuku)
     const sysAudioTracks = this.displayStream?.getAudioTracks() ?? [];
     const micAudioTracks = this.micStream?.getAudioTracks() ?? [];
+    const rawVideoTrack = this.displayStream?.getVideoTracks()[0] ?? null;
     const outputTracks: MediaStreamTrack[] = [];
 
-    const canvasStream = canvas.captureStream(this.settings.fps);
-    outputTracks.push(...canvasStream.getVideoTracks());
+    const needsCanvasComposite =
+      Boolean(this.webcamVideo) ||
+      this.settings.highlightClicks ||
+      this.settings.showKeystrokes ||
+      this.settings.enableLiveAnnotations;
+
+    let compositeCtx: CanvasRenderingContext2D | null = null;
+    if (!needsCanvasComposite && rawVideoTrack) {
+      // Přímý hardwarový průchod stopy obrazovky bez 2D canvas kopie a bez JS časovače
+      outputTracks.push(rawVideoTrack);
+    } else {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Nelze inicializovat kompoziční plátno pro nahrávání.');
+      }
+      this.compositeCanvas = canvas;
+      compositeCtx = ctx;
+
+      const canvasStream = canvas.captureStream(this.settings.fps);
+      outputTracks.push(...canvasStream.getVideoTracks());
+    }
 
     if (sysAudioTracks.length > 0 || micAudioTracks.length > 0) {
       const audioCtx = new AudioContext();
@@ -759,7 +834,7 @@ export class WebVideoRecorder {
     const mimeType = pickSupportedMimeType('mp4');
     this.mimeType = mimeType;
     const preset =
-      VIDEO_FPS_PRESETS.find((p) => p.fps === this.settings.fps) ?? VIDEO_FPS_PRESETS[1];
+      VIDEO_FPS_PRESETS.find((p) => p.fps === this.settings.fps) ?? VIDEO_FPS_PRESETS[2];
 
     const recorder = new MediaRecorder(new MediaStream(outputTracks), {
       mimeType,
@@ -787,15 +862,19 @@ export class WebVideoRecorder {
 
     this.attachInputEffectListeners();
 
-    const frameIntervalMs = Math.max(16, Math.round(1000 / this.settings.fps));
-    const drawCompositeFrame = () => {
-      if (!this.screenVideo || !this.compositeCanvas || this.state.phase === 'paused') return;
-      ctx.drawImage(this.screenVideo, 0, 0, width, height);
-      this.drawOverlaysOntoCanvas(ctx, width, height);
-    };
+    if (compositeCtx) {
+      const ctx = compositeCtx;
+      const frameIntervalMs = Math.max(15, Math.round(1000 / this.settings.fps));
+      const drawCompositeFrame = () => {
+        if (!this.screenVideo || !this.compositeCanvas || this.state.phase === 'paused') return;
+        ctx.drawImage(this.screenVideo, 0, 0, width, height);
+        this.drawOverlaysOntoCanvas(ctx, width, height);
+      };
 
-    drawCompositeFrame();
-    this.drawTimerId = window.setInterval(drawCompositeFrame, frameIntervalMs);
+      drawCompositeFrame();
+      // Web Worker časovač zabraňuje Chrome/Edge v přepnutí nahrávání na 1 FPS na pozadí
+      this.stopDrawTimer = createUnthrottledInterval(drawCompositeFrame, frameIntervalMs);
+    }
 
     this.recordingStartTs = performance.now();
     this.accumulatedPausedMs = 0;
@@ -1156,9 +1235,9 @@ export class WebVideoRecorder {
   }
 
   private cleanup() {
-    if (this.drawTimerId !== null) {
-      clearInterval(this.drawTimerId);
-      this.drawTimerId = null;
+    if (this.stopDrawTimer) {
+      this.stopDrawTimer();
+      this.stopDrawTimer = null;
     }
     if (this.statusTimerId !== null) {
       clearInterval(this.statusTimerId);

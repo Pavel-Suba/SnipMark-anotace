@@ -151,7 +151,7 @@ export interface VideoRecordingSettings {
 }
 
 export const DEFAULT_VIDEO_RECORDING_SETTINGS: VideoRecordingSettings = {
-  fps: 15,
+  fps: 30,
   audioMode: 'none',
   countdownSeconds: 3,
   highlightClicks: true,

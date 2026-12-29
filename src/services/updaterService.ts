@@ -72,10 +72,12 @@ function getTauriEvent(): TauriEventApi | null {
   return w.__TAURI__?.event ?? null;
 }
 
+const FALLBACK_APP_VERSION = '1.2.5';
+
 export function createInitialUpdateState(): UpdateState {
   return {
     status: 'idle',
-    currentVersion: '1.1.0',
+    currentVersion: FALLBACK_APP_VERSION,
     availableVersion: null,
     releaseDate: null,
     releaseNotes: null,
@@ -90,12 +92,12 @@ export function createInitialUpdateState(): UpdateState {
 
 export async function fetchAppVersion(): Promise<string> {
   const core = getTauriCore();
-  if (!core) return '1.1.0';
+  if (!core) return FALLBACK_APP_VERSION;
   try {
     const version = await core.invoke<string>('get_app_version');
-    return typeof version === 'string' && version.trim() ? version.trim() : '1.1.0';
+    return typeof version === 'string' && version.trim() ? version.trim() : FALLBACK_APP_VERSION;
   } catch {
-    return '1.1.0';
+    return FALLBACK_APP_VERSION;
   }
 }
 
@@ -104,7 +106,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   if (!core) {
     return {
       status: 'unconfigured',
-      currentVersion: '1.1.0',
+      currentVersion: FALLBACK_APP_VERSION,
       message: 'Kontrola aktualizací je dostupná v nainstalované desktopové aplikaci SnipMark pro Windows.',
     };
   }

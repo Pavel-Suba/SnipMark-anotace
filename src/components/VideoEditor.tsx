@@ -420,6 +420,8 @@ export default function VideoEditor({
           muteAudio,
           blurRegions,
           suggestedName: `${baseName}.${exportFormat}`,
+          width: session.width,
+          height: session.height,
         });
         if (res.cancelled) {
           onNotify('Export byl zrušen.');

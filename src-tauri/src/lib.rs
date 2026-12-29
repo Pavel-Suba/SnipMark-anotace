@@ -1033,10 +1033,16 @@ async fn start_desktop_video_region(
         let rw = region.width.clamp(0.0, 1.0 - rx);
         let rh = region.height.clamp(0.0, 1.0 - ry);
 
-        let cap_x = mon.info.x + (rx * (mon.info.width as f64)).round() as i32;
-        let cap_y = mon.info.y + (ry * (mon.info.height as f64)).round() as i32;
-        let cap_w = ((rw * (mon.info.width as f64)).round() as u32).max(16);
-        let cap_h = ((rh * (mon.info.height as f64)).round() as u32).max(16);
+        let mon_w = mon.info.width.max(16);
+        let mon_h = mon.info.height.max(16);
+        let rel_x = ((rx * (mon_w as f64)).round() as u32).min(mon_w.saturating_sub(16));
+        let rel_y = ((ry * (mon_h as f64)).round() as u32).min(mon_h.saturating_sub(16));
+        let max_w = mon_w.saturating_sub(rel_x).max(16);
+        let max_h = mon_h.saturating_sub(rel_y).max(16);
+        let cap_x = mon.info.x + (rel_x as i32);
+        let cap_y = mon.info.y + (rel_y as i32);
+        let cap_w = ((rw * (mon_w as f64)).round() as u32).clamp(16, max_w);
+        let cap_h = ((rh * (mon_h as f64)).round() as u32).clamp(16, max_h);
 
         let target = VideoCaptureTarget {
             x: cap_x,

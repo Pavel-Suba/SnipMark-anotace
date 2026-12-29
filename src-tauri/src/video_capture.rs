@@ -39,7 +39,7 @@ pub struct VideoRecordingSettings {
 impl Default for VideoRecordingSettings {
     fn default() -> Self {
         Self {
-            fps: 15,
+            fps: 30,
             audio_mode: "none".to_string(),
             countdown_seconds: 3,
             highlight_clicks: true,
@@ -75,6 +75,10 @@ pub struct DesktopVideoExportRequest {
     pub mute_audio: bool,
     pub blur_regions: Vec<VideoBlurRegionDto>,
     pub suggested_name: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,7 +133,7 @@ impl Default for DesktopVideoStatus {
             phase: "idle".to_string(),
             countdown_remaining: 0,
             elapsed_ms: 0,
-            fps: 15,
+            fps: 30,
             width: 1280,
             height: 720,
             file_size_bytes: 0,
@@ -207,8 +211,28 @@ pub struct VideoCaptureTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum DesktopCaptureBackend {
-    DdaGrab { output_idx: u32 },
+    DdaGrab {
+        adapter_idx: Option<u32>,
+        output_idx: u32,
+    },
     GdiGrab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum DesktopVideoEncoder {
+    Nvenc,
+    Qsv,
+    Amf,
+    MediaFoundation,
+    Libx264,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedSegmentMeta {
+    path: PathBuf,
+    has_audio: bool,
+    encoder: DesktopVideoEncoder,
 }
 
 struct ActiveVideoRecording {
@@ -217,10 +241,12 @@ struct ActiveVideoRecording {
     target: VideoCaptureTarget,
     settings: VideoRecordingSettings,
     capture_backend: DesktopCaptureBackend,
+    video_encoder: DesktopVideoEncoder,
     keep_fx_overlay_open: bool,
+    fx_watcher_stop: Arc<AtomicBool>,
     mic_device: Option<String>,
     loopback_device: Option<String>,
-    segments: Vec<PathBuf>,
+    segments: Vec<RecordedSegmentMeta>,
     current_child: Option<Child>,
     last_ffmpeg_stderr: Arc<Mutex<String>>,
     started_segment_at: Option<Instant>,
@@ -254,6 +280,7 @@ pub struct AppVideoState {
     media_server: Mutex<Option<LocalMediaServerState>>,
     cached_ffmpeg: Mutex<Option<CachedFfmpegEnv>>,
     cached_backends: Mutex<HashMap<u32, DesktopCaptureBackend>>,
+    cached_encoder: Mutex<Option<DesktopVideoEncoder>>,
     pending_ready_video: Mutex<Option<DesktopVideoReadyPayload>>,
 }
 
@@ -402,6 +429,122 @@ fn classify_audio_devices(devices: &[String]) -> (Option<String>, Option<String>
     (mic, loopback)
 }
 
+fn cache_video_encoder(app: &AppHandle, encoder: DesktopVideoEncoder) {
+    if let Some(state) = app.try_state::<AppVideoState>() {
+        if let Ok(mut guard) = state.cached_encoder.lock() {
+            *guard = Some(encoder);
+        };
+    }
+}
+
+fn get_cached_video_encoder(app: &AppHandle) -> Option<DesktopVideoEncoder> {
+    let state = app.try_state::<AppVideoState>()?;
+    let val = state.cached_encoder.lock().ok().and_then(|g| *g);
+    val
+}
+
+#[cfg(target_os = "windows")]
+fn test_ffmpeg_encoder(ffmpeg_path: &Path, encoder_args: &[&str]) -> bool {
+    let mut cmd = new_silent_command(ffmpeg_path);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:r=30:d=0.1",
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        "nv12",
+    ]);
+    cmd.args(encoder_args);
+    cmd.args(["-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn probe_best_video_encoder(ffmpeg_path: &Path) -> DesktopVideoEncoder {
+    let encoders_out = match new_silent_command(ffmpeg_path)
+        .args(["-hide_banner", "-encoders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
+        Err(_) => return DesktopVideoEncoder::Libx264,
+    };
+
+    if encoders_out.contains("h264_nvenc")
+        && test_ffmpeg_encoder(
+            ffmpeg_path,
+            &["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+        )
+    {
+        return DesktopVideoEncoder::Nvenc;
+    }
+
+    if encoders_out.contains("h264_qsv")
+        && test_ffmpeg_encoder(
+            ffmpeg_path,
+            &["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23"],
+        )
+    {
+        return DesktopVideoEncoder::Qsv;
+    }
+
+    if encoders_out.contains("h264_amf")
+        && test_ffmpeg_encoder(
+            ffmpeg_path,
+            &[
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "transcoding",
+                "-quality",
+                "speed",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                "22",
+                "-qp_p",
+                "22",
+            ],
+        )
+    {
+        return DesktopVideoEncoder::Amf;
+    }
+
+    if encoders_out.contains("h264_mf")
+        && test_ffmpeg_encoder(
+            ffmpeg_path,
+            &[
+                "-c:v",
+                "h264_mf",
+                "-hw_encoding",
+                "true",
+                "-rate_control",
+                "quality",
+                "-quality",
+                "75",
+            ],
+        )
+    {
+        return DesktopVideoEncoder::MediaFoundation;
+    }
+
+    DesktopVideoEncoder::Libx264
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_best_video_encoder(_ffmpeg_path: &Path) -> DesktopVideoEncoder {
+    DesktopVideoEncoder::Libx264
+}
+
 pub fn check_desktop_ffmpeg_info(app: &AppHandle) -> DesktopFfmpegCheck {
     // Pokud už máme prostředí nacachované, vrátíme ho okamžitě bez spouštění dalšího ffmpeg procesu
     if let Some(state) = app.try_state::<AppVideoState>() {
@@ -430,6 +573,16 @@ pub fn check_desktop_ffmpeg_info(app: &AppHandle) -> DesktopFfmpegCheck {
             default_mic_device: None,
         };
     };
+
+    // Předehřejeme detekci GPU H.264 kodéru na pozadí, aby nahrávání odstartovalo bez čekání
+    if get_cached_video_encoder(app).is_none() {
+        let app_for_enc = app.clone();
+        let ff_for_enc = ffmpeg_path.clone();
+        thread::spawn(move || {
+            let best = probe_best_video_encoder(&ff_for_enc);
+            cache_video_encoder(&app_for_enc, best);
+        });
+    }
 
     let audio_devices = detect_dshow_audio_devices(&ffmpeg_path);
     let (default_mic_device, system_loopback_device) = classify_audio_devices(&audio_devices);
@@ -520,26 +673,55 @@ fn serve_video_connection(
 
     let mut range_header: Option<String> = None;
     for line in lines {
-        if let Some(val) = line.strip_prefix("Range:").or_else(|| line.strip_prefix("range:")) {
-            range_header = Some(val.trim().to_string());
-            break;
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(val.trim().to_string());
+                break;
+            }
         }
     }
 
-    let (start, end, is_partial) = if let Some(rh) = range_header {
-        if let Some(spec) = rh.strip_prefix("bytes=") {
-            let mut segs = spec.split('-');
-            let s = segs
-                .next()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            let e = segs
-                .next()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(file_len.saturating_sub(1))
-                .min(file_len.saturating_sub(1));
-            if s <= e && s < file_len {
-                (s, e, true)
+    let (start, end, is_partial) = if file_len == 0 {
+        (0, 0, false)
+    } else if let Some(rh) = range_header {
+        let spec_opt = rh
+            .split(',')
+            .next()
+            .map(str::trim)
+            .and_then(|first| first.strip_prefix("bytes=").or_else(|| first.strip_prefix("BYTES=")));
+        if let Some(spec) = spec_opt {
+            if let Some((s_str, e_str)) = spec.split_once('-') {
+                let s_trim = s_str.trim();
+                let e_trim = e_str.trim();
+                if s_trim.is_empty() {
+                    // Suffix range: bytes=-N (posledních N bajtů souboru)
+                    if let Ok(suffix_len) = e_trim.parse::<u64>() {
+                        if suffix_len > 0 {
+                            let s = file_len.saturating_sub(suffix_len);
+                            (s, file_len.saturating_sub(1), true)
+                        } else {
+                            (0, file_len.saturating_sub(1), false)
+                        }
+                    } else {
+                        (0, file_len.saturating_sub(1), false)
+                    }
+                } else if let Ok(s) = s_trim.parse::<u64>() {
+                    let e = if e_trim.is_empty() {
+                        file_len.saturating_sub(1)
+                    } else {
+                        e_trim
+                            .parse::<u64>()
+                            .unwrap_or(file_len.saturating_sub(1))
+                            .min(file_len.saturating_sub(1))
+                    };
+                    if s <= e && s < file_len {
+                        (s, e, true)
+                    } else {
+                        (0, file_len.saturating_sub(1), false)
+                    }
+                } else {
+                    (0, file_len.saturating_sub(1), false)
+                }
             } else {
                 (0, file_len.saturating_sub(1), false)
             }
@@ -796,6 +978,14 @@ unsafe extern "system" fn native_border_wnd_proc(
 }
 
 #[cfg(target_os = "windows")]
+fn is_fullscreen_capture(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, monitor: &MonitorInfo) -> bool {
+    cap_x <= monitor.x + 1
+        && cap_y <= monitor.y + 1
+        && cap_w >= monitor.width.saturating_sub(2)
+        && cap_h >= monitor.height.saturating_sub(2)
+}
+
+#[cfg(target_os = "windows")]
 fn open_native_video_border(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, monitor: &MonitorInfo) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -807,6 +997,13 @@ fn open_native_video_border(cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32, moni
     };
 
     close_native_video_border();
+
+    // Při snímání celé obrazovky neexistuje místo vně monitoru — nevytváříme 4 vrstvená WS_EX_LAYERED okna
+    // uvnitř snímaného obdélníku, která by brzdila DWM kompozitor.
+    if is_fullscreen_capture(cap_x, cap_y, cap_w, cap_h, monitor) {
+        return;
+    }
+
     NATIVE_BORDER_PAUSED.store(false, Ordering::SeqCst);
     let my_gen = NATIVE_BORDER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -1061,10 +1258,20 @@ fn open_video_fx_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Resul
 // =========================================================================
 
 #[cfg(target_os = "windows")]
-fn spawn_windows_input_fx_watcher(app: AppHandle, stop_flag: Arc<AtomicBool>) {
+fn spawn_windows_input_fx_watcher(
+    app: AppHandle,
+    stop_flag: Arc<AtomicBool>,
+    fx_stop_flag: Arc<AtomicBool>,
+    watch_clicks: bool,
+    watch_keys: bool,
+) {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    if !watch_clicks && !watch_keys {
+        return;
+    }
 
     thread::spawn(move || {
         let mut prev_mouse = [false; 3];
@@ -1093,88 +1300,88 @@ fn spawn_windows_input_fx_watcher(app: AppHandle, stop_flag: Arc<AtomicBool>) {
             (0x7B, "F12"),
         ];
 
-        while !stop_flag.load(Ordering::Relaxed) {
+        while !stop_flag.load(Ordering::Relaxed) && !fx_stop_flag.load(Ordering::Relaxed) {
             unsafe {
                 // 1. Kliknutí myší
-                for (idx, (vk, btn_name)) in mouse_vks.iter().enumerate() {
-                    let down = (GetAsyncKeyState(*vk) as u16 & 0x8000) != 0;
-                    if down && !prev_mouse[idx] {
-                        let mut pt = POINT { x: 0, y: 0 };
-                        if GetCursorPos(&mut pt) != 0 {
-                            let _ = app.emit(
-                                "snipmark://video-input-fx",
-                                DesktopVideoInputFxEvent {
-                                    kind: "click".to_string(),
-                                    x: Some(pt.x),
-                                    y: Some(pt.y),
-                                    button: Some((*btn_name).to_string()),
-                                    label: None,
-                                },
-                            );
+                if watch_clicks {
+                    for (idx, (vk, btn_name)) in mouse_vks.iter().enumerate() {
+                        let down = (GetAsyncKeyState(*vk) as u16 & 0x8000) != 0;
+                        if down && !prev_mouse[idx] {
+                            let mut pt = POINT { x: 0, y: 0 };
+                            if GetCursorPos(&mut pt) != 0 {
+                                let _ = app.emit(
+                                    "snipmark://video-input-fx",
+                                    DesktopVideoInputFxEvent {
+                                        kind: "click".to_string(),
+                                        x: Some(pt.x),
+                                        y: Some(pt.y),
+                                        button: Some((*btn_name).to_string()),
+                                        label: None,
+                                    },
+                                );
+                            }
                         }
+                        prev_mouse[idx] = down;
                     }
-                    prev_mouse[idx] = down;
                 }
 
                 // 2. Klávesové zkratky a speciální klávesy
-                let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
-                let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
-                let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+                if watch_keys {
+                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                    let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+                    let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
 
-                let emit_key = |key_name: &str| {
-                    let mut parts: Vec<&str> = Vec::new();
-                    if ctrl {
-                        parts.push("Ctrl");
-                    }
-                    if alt {
-                        parts.push("Alt");
-                    }
-                    if shift && key_name.len() > 1 {
-                        parts.push("Shift");
-                    } else if shift && (ctrl || alt) {
-                        parts.push("Shift");
-                    }
-                    parts.push(key_name);
-                    let _ = app.emit(
-                        "snipmark://video-input-fx",
-                        DesktopVideoInputFxEvent {
-                            kind: "key".to_string(),
-                            x: None,
-                            y: None,
-                            button: None,
-                            label: Some(parts.join(" + ")),
-                        },
-                    );
-                };
+                    let emit_key = |key_name: &str| {
+                        let mut parts: Vec<&str> = Vec::new();
+                        if ctrl {
+                            parts.push("Ctrl");
+                        }
+                        if alt {
+                            parts.push("Alt");
+                        }
+                        if shift && key_name.len() > 1 {
+                            parts.push("Shift");
+                        } else if shift && (ctrl || alt) {
+                            parts.push("Shift");
+                        }
+                        parts.push(key_name);
+                        let _ = app.emit(
+                            "snipmark://video-input-fx",
+                            DesktopVideoInputFxEvent {
+                                kind: "key".to_string(),
+                                x: None,
+                                y: None,
+                                button: None,
+                                label: Some(parts.join(" + ")),
+                            },
+                        );
+                    };
 
-                for &(vk, name) in watched_keys {
-                    let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
-                    if down && !prev_keys[vk as usize] {
-                        emit_key(name);
+                    for &(vk, name) in watched_keys {
+                        let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+                        if down && !prev_keys[vk as usize] {
+                            emit_key(name);
+                        }
+                        prev_keys[vk as usize] = down;
                     }
-                    prev_keys[vk as usize] = down;
-                }
 
-                // Písmena A–Z a číslice 0–9 zobrazujeme při zkratce (Ctrl/Alt) nebo běžném stisku
-                for vk in 0x30i32..=0x39i32 {
-                    let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
-                    if down && !prev_keys[vk as usize] {
-                        if ctrl || alt {
+                    // Písmena A–Z a číslice 0–9 zobrazujeme při zkratce (Ctrl/Alt)
+                    for vk in 0x30i32..=0x39i32 {
+                        let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+                        if down && !prev_keys[vk as usize] && (ctrl || alt) {
                             let s = ((vk as u8) as char).to_string();
                             emit_key(&s);
                         }
+                        prev_keys[vk as usize] = down;
                     }
-                    prev_keys[vk as usize] = down;
-                }
-                for vk in 0x41i32..=0x5Ai32 {
-                    let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
-                    if down && !prev_keys[vk as usize] {
-                        if ctrl || alt {
+                    for vk in 0x41i32..=0x5Ai32 {
+                        let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+                        if down && !prev_keys[vk as usize] && (ctrl || alt) {
                             let s = ((vk as u8) as char).to_string();
                             emit_key(&s);
                         }
+                        prev_keys[vk as usize] = down;
                     }
-                    prev_keys[vk as usize] = down;
                 }
             }
             thread::sleep(Duration::from_millis(24));
@@ -1183,10 +1390,17 @@ fn spawn_windows_input_fx_watcher(app: AppHandle, stop_flag: Arc<AtomicBool>) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn spawn_windows_input_fx_watcher(_app: AppHandle, _stop_flag: Arc<AtomicBool>) {}
+fn spawn_windows_input_fx_watcher(
+    _app: AppHandle,
+    _stop_flag: Arc<AtomicBool>,
+    _fx_stop_flag: Arc<AtomicBool>,
+    _watch_clicks: bool,
+    _watch_keys: bool,
+) {
+}
 
 // =========================================================================
-// Rychlý výběr backendu a spuštění FFmpeg segmentu (ddagrab + auto-fallback gdigrab)
+// Rychlý výběr backendu a spuštění FFmpeg segmentu (ddagrab + GPU HW kodéry + fallback gdigrab)
 // =========================================================================
 
 fn select_initial_capture_backend(
@@ -1228,9 +1442,12 @@ fn select_initial_capture_backend(
         }
 
         // Na primárním monitoru použijeme GPU ddagrab (output_idx=0), na sekundárních monitorech
-        // zkusíme odpovídající DXGI output_idx (bez blokující sondy; při selhání proběhne automatický fallback na gdigrab).
+        // zkusíme odpovídající DXGI output_idx (při selhání zkusíme druhý GPU adaptér a poté gdigrab).
         if target.monitor.is_primary {
-            DesktopCaptureBackend::DdaGrab { output_idx: 0 }
+            DesktopCaptureBackend::DdaGrab {
+                adapter_idx: None,
+                output_idx: 0,
+            }
         } else {
             let guessed_idx = if target.monitor.index >= 2 {
                 (target.monitor.index - 1) as u32
@@ -1238,6 +1455,7 @@ fn select_initial_capture_backend(
                 1
             };
             DesktopCaptureBackend::DdaGrab {
+                adapter_idx: None,
                 output_idx: guessed_idx,
             }
         }
@@ -1261,24 +1479,51 @@ fn read_ffmpeg_stderr_summary(stderr_arc: &Arc<Mutex<String>>) -> String {
 }
 
 fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
-    let seg_index = rec.segments.len();
-    let seg_path = rec.temp_dir.join(format!("seg_{seg_index}.mp4"));
-    let even_w = (rec.target.width & !1).max(16);
-    let even_h = (rec.target.height & !1).max(16);
-    let fps = rec.settings.fps.clamp(6, 60);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = rec;
+        return Err("Nativní desktopové nahrávání videa je určeno pro Windows.".to_string());
+    }
 
-    if let Ok(mut err_buf) = rec.last_ffmpeg_stderr.lock() {
-        err_buf.clear();
-    };
-
-    let mut cmd = new_silent_command(&rec.ffmpeg_path);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-
-    // Video vstup: primárně GPU Desktop Duplication (ddagrab), jinak spolehlivý gdigrab
     #[cfg(target_os = "windows")]
     {
+        let seg_index = rec.segments.len();
+        let seg_path = rec.temp_dir.join(format!("seg_{seg_index}.mp4"));
+        let even_w = (rec.target.width & !1).max(16);
+        let even_h = (rec.target.height & !1).max(16);
+        let fps = rec.settings.fps.clamp(6, 60);
+        let fps_str = fps.to_string();
+        let gop_str = (fps * 2).max(12).to_string();
+
+        if let Ok(mut err_buf) = rec.last_ffmpeg_stderr.lock() {
+            err_buf.clear();
+        };
+
+        let mut audio_inputs: Vec<String> = Vec::new();
+        if rec.status.mic_enabled {
+            if let Some(ref mic) = rec.mic_device {
+                audio_inputs.push(mic.clone());
+            }
+        }
+        if rec.status.system_audio_enabled {
+            if let Some(ref lb) = rec.loopback_device {
+                if !audio_inputs.iter().any(|d| d == lb) {
+                    audio_inputs.push(lb.clone());
+                }
+            }
+        }
+
+        let mut cmd = new_silent_command(&rec.ffmpeg_path);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+
+        // Video + audio vstupy: primárně GPU Desktop Duplication (ddagrab) přes -init_hw_device d3d11va,
+        // s nulovým kopírováním přímo do h264_nvenc na NVIDIA GPU, jinak spolehlivý gdigrab.
+        let use_d3d11_zero_copy: bool;
         match rec.capture_backend {
-            DesktopCaptureBackend::DdaGrab { output_idx } => {
+            DesktopCaptureBackend::DdaGrab {
+                adapter_idx,
+                output_idx,
+            } => {
                 let rel_x = (rec.target.x - rec.target.monitor.x).max(0);
                 let rel_y = (rec.target.y - rec.target.monitor.y).max(0);
                 let max_w = rec
@@ -1295,22 +1540,65 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     & !1;
                 let dda_w = even_w.min(max_w.max(16)).max(16);
                 let dda_h = even_h.min(max_h.max(16)).max(16);
-                // output_fmt=bgra řeší 10bit/HDR displeje; převod do yuv420p necháváme vícevláknovému výstupu
-                let dda_graph = format!(
-                    "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:dup_frames=1:output_fmt=bgra:offset_x={rel_x}:offset_y={rel_y}:video_size={dda_w}x{dda_h},hwdownload,format=bgra"
+
+                if let Some(adapter) = adapter_idx {
+                    cmd.args([
+                        "-init_hw_device",
+                        &format!("d3d11va=dda:{adapter}"),
+                        "-filter_hw_device",
+                        "dda",
+                    ]);
+                } else {
+                    cmd.args(["-init_hw_device", "d3d11va=dda", "-filter_hw_device", "dda"]);
+                }
+
+                // Audio vstupy při ddagrab -filter_complex mají indexy 0 (a případně 1)
+                for dev in &audio_inputs {
+                    cmd.args([
+                        "-thread_queue_size",
+                        "128",
+                        "-f",
+                        "dshow",
+                        "-rtbufsize",
+                        "64M",
+                        "-i",
+                        &format!("audio={dev}"),
+                    ]);
+                }
+
+                // allow_fallback=1 brání selhání na 10bit/HDR/ACM displejích Windows 11;
+                // dup_frames je od FFmpeg 6.1 výchozí (1) a vynechání zajišťuje kompatibilitu i s FFmpeg 6.0.
+                let dda_src = format!(
+                    "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:output_fmt=bgra:allow_fallback=1:offset_x={rel_x}:offset_y={rel_y}:video_size={dda_w}x{dda_h}"
                 );
-                cmd.args(["-f", "lavfi", "-i", &dda_graph]);
+
+                // NVIDIA NVENC dokáže kódovat přímo D3D11 GPU texturu bez hwdownload kopie do RAM
+                use_d3d11_zero_copy = rec.video_encoder == DesktopVideoEncoder::Nvenc;
+                let video_chain = if use_d3d11_zero_copy {
+                    format!("{dda_src}[vout]")
+                } else {
+                    format!("{dda_src},hwdownload,format=bgra[vout]")
+                };
+
+                if audio_inputs.len() == 2 {
+                    let fc = format!(
+                        "{video_chain};[0:a]aresample=async=1:first_pts=0[a1];[1:a]aresample=async=1:first_pts=0[a2];[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0[aout]"
+                    );
+                    cmd.args(["-filter_complex", &fc, "-map", "[vout]", "-map", "[aout]"]);
+                } else if audio_inputs.len() == 1 {
+                    let fc = format!("{video_chain};[0:a]aresample=async=1:first_pts=0[aout]");
+                    cmd.args(["-filter_complex", &fc, "-map", "[vout]", "-map", "[aout]"]);
+                } else {
+                    cmd.args(["-filter_complex", &video_chain, "-map", "[vout]", "-an"]);
+                }
             }
             DesktopCaptureBackend::GdiGrab => {
+                use_d3d11_zero_copy = false;
                 cmd.args([
                     "-f",
                     "gdigrab",
-                    "-rtbufsize",
-                    "512M",
-                    "-probesize",
-                    "42M",
                     "-framerate",
-                    &fps.to_string(),
+                    &fps_str,
                     "-offset_x",
                     &rec.target.x.to_string(),
                     "-offset_y",
@@ -1322,178 +1610,237 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     "-i",
                     "desktop",
                 ]);
-            }
-        }
-    }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        return Err("Nativní desktopové nahrávání videa je určeno pro Windows.".to_string());
-    }
-
-    let mut audio_inputs: Vec<String> = Vec::new();
-    if rec.status.mic_enabled {
-        if let Some(ref mic) = rec.mic_device {
-            audio_inputs.push(mic.clone());
-        }
-    }
-    if rec.status.system_audio_enabled {
-        if let Some(ref lb) = rec.loopback_device {
-            if !audio_inputs.iter().any(|d| d == lb) {
-                audio_inputs.push(lb.clone());
-            }
-        }
-    }
-
-    for dev in &audio_inputs {
-        cmd.args([
-            "-f",
-            "dshow",
-            "-rtbufsize",
-            "256M",
-            "-i",
-            &format!("audio={dev}"),
-        ]);
-    }
-
-    if audio_inputs.len() == 2 {
-        cmd.args([
-            "-filter_complex",
-            "[1:a]aresample=async=1:first_pts=0[a1];[2:a]aresample=async=1:first_pts=0[a2];[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0[aout]",
-            "-map",
-            "0:v:0",
-            "-map",
-            "[aout]",
-        ]);
-    } else if audio_inputs.len() == 1 {
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-af",
-            "aresample=async=1:first_pts=0",
-        ]);
-    } else {
-        cmd.args(["-map", "0:v:0", "-an"]);
-    }
-
-    // Fragmentovaný MP4 při živém záznamu: okamžité zastavení bez přepisování celého souboru,
-    // rychlý vícevláknový BGRA->YUV420P převod (fast_bilinear) a zero-latency kódování bez zasekávání FPS.
-    let fps_str = fps.to_string();
-    cmd.args([
-        "-filter_threads",
-        "0",
-        "-sws_flags",
-        "fast_bilinear",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "zerolatency",
-        "-threads",
-        "0",
-        "-crf",
-        "22",
-        "-pix_fmt",
-        "yuv420p",
-        "-fps_mode",
-        "cfr",
-        "-r",
-        &fps_str,
-        "-g",
-        &fps_str,
-        "-movflags",
-        "+frag_keyframe+empty_moov+default_base_moof",
-    ]);
-
-    if !audio_inputs.is_empty() {
-        rec.has_audio = true;
-        cmd.args(["-c:a", "aac", "-b:a", "128k"]);
-    }
-
-    cmd.arg(&seg_path);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Nepodařilo se spustit záznam FFmpeg: {e}"))?;
-
-    // Sbíráme stderr FFmpeg na pozadí, aby nikdy neblokoval rouru a abychom znali přesnou příčinu chyby
-    if let Some(stderr) = child.stderr.take() {
-        let stderr_store = rec.last_ffmpeg_stderr.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else { break };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+                for dev in &audio_inputs {
+                    cmd.args([
+                        "-thread_queue_size",
+                        "128",
+                        "-f",
+                        "dshow",
+                        "-rtbufsize",
+                        "64M",
+                        "-i",
+                        &format!("audio={dev}"),
+                    ]);
                 }
-                if let Ok(mut buf) = stderr_store.lock() {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(trimmed);
-                    if buf.len() > 1400 {
-                        let start = buf.len() - 1400;
-                        let safe_start = buf
-                            .char_indices()
-                            .find(|(idx, _)| *idx >= start)
-                            .map(|(idx, _)| idx)
-                            .unwrap_or(0);
-                        buf.drain(..safe_start);
-                    }
-                };
-            }
-        });
-    }
 
-    rec.segments.push(seg_path);
-    rec.current_child = Some(child);
-    rec.started_segment_at = Some(Instant::now());
-    Ok(())
+                if audio_inputs.len() == 2 {
+                    cmd.args([
+                        "-filter_complex",
+                        "[1:a]aresample=async=1:first_pts=0[a1];[2:a]aresample=async=1:first_pts=0[a2];[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0[aout]",
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "[aout]",
+                    ]);
+                } else if audio_inputs.len() == 1 {
+                    cmd.args([
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0",
+                        "-af",
+                        "aresample=async=1:first_pts=0",
+                    ]);
+                } else {
+                    cmd.args(["-map", "0:v:0", "-an"]);
+                }
+            }
+        }
+        if !use_d3d11_zero_copy {
+            cmd.args(["-filter_threads", "0", "-sws_flags", "fast_bilinear"]);
+        }
+
+        // Výběr kodéru: GPU HW kodér (NVENC/QSV/AMF/MediaFoundation) nebo plně vícevláknový libx264
+        // (BEZ -tune zerolatency, které vypíná frame-level multithreading a zasekává živé snímání).
+        match rec.video_encoder {
+            DesktopVideoEncoder::Nvenc => {
+                cmd.args([
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p1",
+                    "-tune",
+                    "ll",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    "23",
+                    "-b:v",
+                    "0",
+                    "-profile:v",
+                    "high",
+                ]);
+                if !use_d3d11_zero_copy {
+                    cmd.args(["-pix_fmt", "nv12"]);
+                }
+            }
+            DesktopVideoEncoder::Qsv => {
+                cmd.args([
+                    "-c:v",
+                    "h264_qsv",
+                    "-preset",
+                    "veryfast",
+                    "-global_quality",
+                    "23",
+                    "-pix_fmt",
+                    "nv12",
+                ]);
+            }
+            DesktopVideoEncoder::Amf => {
+                cmd.args([
+                    "-c:v",
+                    "h264_amf",
+                    "-usage",
+                    "transcoding",
+                    "-quality",
+                    "speed",
+                    "-rc",
+                    "cqp",
+                    "-qp_i",
+                    "22",
+                    "-qp_p",
+                    "22",
+                    "-pix_fmt",
+                    "nv12",
+                ]);
+            }
+            DesktopVideoEncoder::MediaFoundation => {
+                cmd.args([
+                    "-c:v",
+                    "h264_mf",
+                    "-hw_encoding",
+                    "true",
+                    "-rate_control",
+                    "quality",
+                    "-quality",
+                    "75",
+                    "-pix_fmt",
+                    "nv12",
+                ]);
+            }
+            DesktopVideoEncoder::Libx264 => {
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-threads",
+                    "0",
+                    "-crf",
+                    "22",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+        }
+
+        cmd.args([
+            "-fps_mode",
+            "cfr",
+            "-r",
+            &fps_str,
+            "-g",
+            &gop_str,
+            "-video_track_timescale",
+            "90000",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+        ]);
+
+        let seg_has_audio = !audio_inputs.is_empty();
+        if seg_has_audio {
+            rec.has_audio = true;
+            cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+        }
+
+        cmd.arg(&seg_path);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Nepodařilo se spustit záznam FFmpeg: {e}"))?;
+
+        // Sbíráme stderr FFmpeg na pozadí, aby nikdy neblokoval rouru a abychom znali přesnou příčinu chyby
+        if let Some(stderr) = child.stderr.take() {
+            let stderr_store = rec.last_ffmpeg_stderr.clone();
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line_res in reader.lines() {
+                    let Ok(line) = line_res else { break };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut buf) = stderr_store.lock() {
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        buf.push_str(trimmed);
+                        if buf.len() > 1400 {
+                            let start = buf.len() - 1400;
+                            let safe_start = buf
+                                .char_indices()
+                                .find(|(idx, _)| *idx >= start)
+                                .map(|(idx, _)| idx)
+                                .unwrap_or(0);
+                            buf.drain(..safe_start);
+                        }
+                    };
+                }
+            });
+        }
+
+        rec.segments.push(RecordedSegmentMeta {
+            path: seg_path,
+            has_audio: seg_has_audio,
+            encoder: rec.video_encoder,
+        });
+        rec.current_child = Some(child);
+        rec.started_segment_at = Some(Instant::now());
+        Ok(())
+    }
 }
 
-fn stop_active_ffmpeg_segment(rec: &mut ActiveVideoRecording) {
+fn stop_ffmpeg_child(mut child: Child) {
+    // Korektní ukončení FFmpeg zapsáním 'q' na stdin (volat MIMO MutexGuard!)
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"q\n");
+        let _ = stdin.flush();
+    }
+
+    let wait_start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if wait_start.elapsed() > Duration::from_secs(6) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn take_active_ffmpeg_child(rec: &mut ActiveVideoRecording) -> Option<Child> {
     if let Some(started) = rec.started_segment_at.take() {
         rec.accumulated_ms = rec
             .accumulated_ms
             .saturating_add(started.elapsed().as_millis() as u64);
     }
-
-    if let Some(mut child) = rec.current_child.take() {
-        // Korektní ukončení FFmpeg zapsáním 'q' na stdin
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(b"q\n");
-            let _ = stdin.flush();
-        }
-
-        let wait_start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if wait_start.elapsed() > Duration::from_secs(6) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(35));
-                }
-                Err(_) => break,
-            }
-        }
-    }
+    rec.current_child.take()
 }
 
-fn compute_segments_size(segments: &[PathBuf]) -> u64 {
+fn compute_segments_size(segments: &[RecordedSegmentMeta]) -> u64 {
     segments
         .iter()
-        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .filter_map(|seg| fs::metadata(&seg.path).ok().map(|m| m.len()))
         .sum()
 }
 
@@ -1514,6 +1861,224 @@ pub fn take_pending_video_ready(app: &AppHandle) -> Option<DesktopVideoReadyPayl
     let state = app.try_state::<AppVideoState>()?;
     let payload = state.pending_ready_video.lock().ok().and_then(|mut g| g.take());
     payload
+}
+
+fn merge_recorded_segments(
+    ffmpeg_path: &Path,
+    temp_dir: &Path,
+    valid_segments: &[RecordedSegmentMeta],
+    fps: u32,
+) -> PathBuf {
+    if valid_segments.len() == 1 {
+        let remuxed_path = temp_dir.join("final.mp4");
+        let remux_ok = new_silent_command(ffmpeg_path)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&valid_segments[0].path)
+            .args(["-c", "copy", "-movflags", "+faststart"])
+            .arg(&remuxed_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if remux_ok
+            && fs::metadata(&remuxed_path)
+                .map(|m| m.len() > 256)
+                .unwrap_or(false)
+        {
+            return remuxed_path;
+        }
+        return valid_segments[0].path.clone();
+    }
+
+    let any_audio = valid_segments.iter().any(|s| s.has_audio);
+    let all_audio = valid_segments.iter().all(|s| s.has_audio);
+    let first_encoder = valid_segments[0].encoder;
+    let uniform_encoder = valid_segments.iter().all(|s| s.encoder == first_encoder);
+
+    // Pokud některé segmenty mají zvuk a jiné ne (např. uživatel přepnul mikrofon během záznamu),
+    // doplníme němým segmentům tichou AAC stopu bez překódování videa, aby šly všechny beze ztrát spojit.
+    let mut normalized_paths: Vec<PathBuf> = Vec::with_capacity(valid_segments.len());
+    for (idx, seg) in valid_segments.iter().enumerate() {
+        if any_audio && !seg.has_audio {
+            let padded_path = temp_dir.join(format!("seg_{idx}_sil.mp4"));
+            let pad_ok = new_silent_command(ffmpeg_path)
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&seg.path)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=48000:cl=stereo",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&padded_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if pad_ok
+                && fs::metadata(&padded_path)
+                    .map(|m| m.len() > 256)
+                    .unwrap_or(false)
+            {
+                normalized_paths.push(padded_path);
+                continue;
+            }
+        }
+        normalized_paths.push(seg.path.clone());
+    }
+
+    let list_path = temp_dir.join("concat.txt");
+    let merged_path = temp_dir.join("merged.mp4");
+    let list_content: String = normalized_paths
+        .iter()
+        .map(|p| {
+            let escaped = p.to_string_lossy().replace('\'', "'\\''");
+            format!("file '{escaped}'\n")
+        })
+        .collect();
+    let _ = fs::write(&list_path, list_content);
+
+    // 1. Rychlé bez-rekódovací spojení (-c copy), pokud jsou toky kompatibilní
+    if uniform_encoder && (all_audio || !any_audio || normalized_paths.len() == valid_segments.len())
+    {
+        let concat_ok = new_silent_command(ffmpeg_path)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+            ])
+            .arg(&list_path)
+            .args(["-c", "copy", "-movflags", "+faststart"])
+            .arg(&merged_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if concat_ok
+            && fs::metadata(&merged_path)
+                .map(|m| m.len() > 256)
+                .unwrap_or(false)
+        {
+            return merged_path;
+        }
+    }
+
+    // 2. Bezpečný fallback přes filter_complex concat + rychlé překódování, aby se NIKDY nezahodily segmenty 1..N
+    let reencoded_path = temp_dir.join("merged_reenc.mp4");
+    let fps_str = fps.clamp(6, 60).to_string();
+    let mut cmd = new_silent_command(ffmpeg_path);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    for p in &normalized_paths {
+        cmd.arg("-i").arg(p);
+    }
+
+    let n = normalized_paths.len();
+    let mut fc = String::new();
+    for i in 0..n {
+        if any_audio {
+            fc.push_str(&format!(
+                "[{i}:v:0]fps={fps_str},format=yuv420p,setpts=PTS-STARTPTS[v{i}];[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];"
+            ));
+        } else {
+            fc.push_str(&format!(
+                "[{i}:v:0]fps={fps_str},format=yuv420p,setpts=PTS-STARTPTS[v{i}];"
+            ));
+        }
+    }
+    for i in 0..n {
+        if any_audio {
+            fc.push_str(&format!("[v{i}][a{i}]"));
+        } else {
+            fc.push_str(&format!("[v{i}]"));
+        }
+    }
+    if any_audio {
+        fc.push_str(&format!("concat=n={n}:v=1:a=1[vout][aout]"));
+        cmd.args([
+            "-filter_complex",
+            &fc,
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "21",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+        ]);
+    } else {
+        fc.push_str(&format!("concat=n={n}:v=1:a=0[vout]"));
+        cmd.args([
+            "-filter_complex",
+            &fc,
+            "-map",
+            "[vout]",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "21",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ]);
+    }
+
+    let reenc_ok = cmd
+        .arg(&reencoded_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if reenc_ok
+        && fs::metadata(&reencoded_path)
+            .map(|m| m.len() > 256)
+            .unwrap_or(false)
+    {
+        return reencoded_path;
+    }
+
+    valid_segments[0].path.clone()
 }
 
 pub fn start_video_recording_workflow(
@@ -1557,6 +2122,10 @@ pub fn start_video_recording_workflow(
         None => (None, None),
     };
 
+    let cached_encoder = get_cached_video_encoder(&app);
+    let initial_encoder = cached_encoder.unwrap_or(DesktopVideoEncoder::Libx264);
+    let needs_encoder_probe = cached_encoder.is_none() && cfg!(target_os = "windows");
+
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -1599,14 +2168,17 @@ pub fn start_video_recording_workflow(
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let ffmpeg_for_audio = ffmpeg_path.clone();
+    let fx_watcher_stop = Arc::new(AtomicBool::new(false));
+    let ffmpeg_for_probes = ffmpeg_path.clone();
     let active_arc = Arc::new(Mutex::new(ActiveVideoRecording {
         ffmpeg_path,
         temp_dir,
         target: target.clone(),
         settings: settings.clone(),
         capture_backend: initial_backend,
+        video_encoder: initial_encoder,
         keep_fx_overlay_open: false,
+        fx_watcher_stop: fx_watcher_stop.clone(),
         mic_device,
         loopback_device,
         segments: Vec::new(),
@@ -1633,9 +2205,12 @@ pub fn start_video_recording_workflow(
 
     emit_video_status(&app, &initial_status);
 
-    // Okamžitě otevřeme ovládací HUD a nativní 1px Win32 rámeček (obojí skryté ze záznamu, 0 ms blokování)
+    // Otevřeme ovládací HUD; nativní 1px Win32 rámeček otevíráme jen pro ddagrab (a mimo fullscreen),
+    // aby při fallbacku na gdigrab nikdy nebrzdil BitBlt přes WS_EX_LAYERED / WDA_EXCLUDEFROMCAPTURE.
     open_video_hud_window(&app, &target.monitor)?;
-    open_native_video_border(target.x, target.y, even_w, even_h, &target.monitor);
+    if matches!(initial_backend, DesktopCaptureBackend::DdaGrab { .. }) {
+        open_native_video_border(target.x, target.y, even_w, even_h, &target.monitor);
+    }
 
     // FX vrstvu (kliknutí / klávesy / webkamera) otevřeme souběžně s odpočtem, aby na „1“ nic nezdržovala
     let passive_fx_requested = settings.highlight_clicks || settings.show_keystrokes;
@@ -1651,20 +2226,34 @@ pub fn start_video_recording_workflow(
         };
         let _ = open_video_fx_overlay_window(&app, &target.monitor);
         if passive_fx_requested {
-            spawn_windows_input_fx_watcher(app.clone(), stop_flag.clone());
+            spawn_windows_input_fx_watcher(
+                app.clone(),
+                stop_flag.clone(),
+                fx_watcher_stop.clone(),
+                settings.highlight_clicks,
+                settings.show_keystrokes,
+            );
         }
     }
 
     let app_clone = app.clone();
     thread::spawn(move || {
-        // Pokud nebyla zvuková zařízení ještě nacachovaná a uživatel zvuk chce, zjistíme je na pozadí během odpočtu
+        // Sonda audio zařízení na pozadí během odpočtu (pokud ještě nejsou v cache)
         let audio_probe_handle = if needs_audio_probe {
-            let ff = ffmpeg_for_audio.clone();
+            let ff = ffmpeg_for_probes.clone();
             Some(thread::spawn(move || {
                 let devices = detect_dshow_audio_devices(&ff);
                 let (mic, lb) = classify_audio_devices(&devices);
                 (devices, mic, lb)
             }))
+        } else {
+            None
+        };
+
+        // Sonda nejrychlejšího GPU kodéru na pozadí během odpočtu (pokud ještě není v cache)
+        let encoder_probe_handle = if needs_encoder_probe {
+            let ff = ffmpeg_for_probes.clone();
+            Some(thread::spawn(move || probe_best_video_encoder(&ff)))
         } else {
             None
         };
@@ -1676,14 +2265,19 @@ pub fn start_video_recording_workflow(
                 if stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(mut rec) = active_arc.lock() {
-                    if rec.cancelled {
-                        return;
+                let st_opt = {
+                    if let Ok(mut rec) = active_arc.lock() {
+                        if rec.cancelled {
+                            return;
+                        }
+                        rec.status.phase = "countdown".to_string();
+                        rec.status.countdown_remaining = rem;
+                        Some(rec.status.clone())
+                    } else {
+                        None
                     }
-                    rec.status.phase = "countdown".to_string();
-                    rec.status.countdown_remaining = rem;
-                    let st = rec.status.clone();
-                    drop(rec);
+                };
+                if let Some(st) = st_opt {
                     emit_video_status(&app_clone, &st);
                 }
                 for _ in 0..10 {
@@ -1705,7 +2299,7 @@ pub fn start_video_recording_workflow(
                 if let Some(state) = app_clone.try_state::<AppVideoState>() {
                     if let Ok(mut guard) = state.cached_ffmpeg.lock() {
                         *guard = Some(CachedFfmpegEnv {
-                            ffmpeg_path: ffmpeg_for_audio.clone(),
+                            ffmpeg_path: ffmpeg_for_probes.clone(),
                             audio_devices: devices,
                             default_mic: mic.clone(),
                             system_loopback: lb.clone(),
@@ -1721,88 +2315,195 @@ pub fn start_video_recording_workflow(
             }
         }
 
+        // Aplikace výsledku sondy GPU kodéru (pokud stihl doběhnout nebo u krátkého odpočtu)
+        if let Some(handle) = encoder_probe_handle {
+            if let Ok(best_enc) = handle.join() {
+                cache_video_encoder(&app_clone, best_enc);
+                if let Ok(mut rec) = active_arc.lock() {
+                    rec.video_encoder = best_enc;
+                };
+            }
+        } else if let Some(cached_enc) = get_cached_video_encoder(&app_clone) {
+            if let Ok(mut rec) = active_arc.lock() {
+                rec.video_encoder = cached_enc;
+            };
+        }
+
         if stop_flag.load(Ordering::Relaxed) {
             return;
         }
 
-        // 2. Okamžité spuštění FFmpeg nahrávání
-        let spawned_backend = {
+        // 2. Spuštění FFmpeg nahrávání
+        let spawn_result = {
             let Ok(mut rec) = active_arc.lock() else {
                 return;
             };
             if rec.cancelled {
                 return;
             }
-            if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
-                rec.status.phase = "error".to_string();
-                rec.status.message = Some(err.clone());
-                let st = rec.status.clone();
-                drop(rec);
+            match spawn_ffmpeg_segment(&mut rec) {
+                Ok(()) => {
+                    rec.status.phase = "recording".to_string();
+                    rec.status.countdown_remaining = 0;
+                    Ok(rec.status.clone())
+                }
+                Err(err) => {
+                    rec.status.phase = "error".to_string();
+                    rec.status.message = Some(err.clone());
+                    Err((rec.status.clone(), err))
+                }
+            }
+        };
+
+        match spawn_result {
+            Ok(st) => emit_video_status(&app_clone, &st),
+            Err((st, err)) => {
+                close_native_video_border();
                 emit_video_status(&app_clone, &st);
                 emit_video_error(&app_clone, err);
                 return;
             }
-            rec.status.phase = "recording".to_string();
-            rec.status.countdown_remaining = 0;
-            let st = rec.status.clone();
-            let backend = rec.capture_backend;
-            drop(rec);
-            emit_video_status(&app_clone, &st);
-            backend
-        };
+        }
 
-        // Rychlá kontrola zdraví prvního segmentu: pokud GPU ddagrab na tomto PC/monitoru okamžitě selže,
-        // bez přerušení přepneme na stabilní gdigrab a uložíme to do cache.
-        if matches!(spawned_backend, DesktopCaptureBackend::DdaGrab { .. }) {
-            thread::sleep(Duration::from_millis(380));
-            if !stop_flag.load(Ordering::Relaxed) {
-                let mut close_fx_window = false;
-                let mut fallback_error: Option<(DesktopVideoStatus, String)> = None;
-                if let Ok(mut rec) = active_arc.lock() {
-                    let mut fallback_needed = false;
-                    if rec.status.phase == "recording" {
-                        if let Some(ref mut child) = rec.current_child {
-                            if let Ok(Some(exit_status)) = child.try_wait() {
-                                if !exit_status.success() {
-                                    fallback_needed = true;
-                                }
-                            }
-                        }
-                    }
-                    if fallback_needed {
-                        rec.current_child = None;
-                        rec.started_segment_at = None;
-                        if let Some(failed_seg) = rec.segments.pop() {
-                            let _ = fs::remove_file(failed_seg);
-                        }
-                        rec.capture_backend = DesktopCaptureBackend::GdiGrab;
-                        let mon_id = rec.target.monitor.id;
-                        cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
-                        if !rec.settings.enable_webcam_pip {
-                            rec.keep_fx_overlay_open = false;
-                            close_fx_window = true;
-                        }
-                        if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
-                            rec.status.phase = "error".to_string();
-                            rec.status.message = Some(err.clone());
-                            fallback_error = Some((rec.status.clone(), err));
-                        }
-                    } else if rec.status.phase == "recording" {
-                        let mon_id = rec.target.monitor.id;
-                        cache_capture_backend(&app_clone, mon_id, spawned_backend);
-                    }
-                };
-                if close_fx_window {
-                    if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
-                        let _ = fx_win.hide();
-                        let _ = fx_win.close();
-                    }
-                }
-                if let Some((st, err)) = fallback_error {
-                    emit_video_status(&app_clone, &st);
-                    emit_video_error(&app_clone, err);
+        // Vícekroková kontrola zdraví startu (max 3 pokusy: HW kodér -> libx264 -> ddagrab adaptér 1 -> gdigrab).
+        // Jakmile segment začne zapisovat data (> 512 B) a proces žije, okamžitě pokračujeme.
+        for _attempt in 0..4 {
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let mut exited_with_error = false;
+
+            for _step in 0..8 {
+                thread::sleep(Duration::from_millis(120));
+                if stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
+                let check = {
+                    let Ok(mut rec) = active_arc.lock() else {
+                        return;
+                    };
+                    if rec.status.phase != "recording" || rec.cancelled {
+                        return;
+                    }
+                    let exited = rec
+                        .current_child
+                        .as_mut()
+                        .and_then(|c| c.try_wait().ok().flatten());
+                    let seg_bytes = rec
+                        .segments
+                        .last()
+                        .and_then(|s| fs::metadata(&s.path).ok().map(|m| m.len()))
+                        .unwrap_or(0);
+                    (exited, seg_bytes)
+                };
+
+                if let Some(exit_status) = check.0 {
+                    if !exit_status.success() {
+                        exited_with_error = true;
+                        break;
+                    }
+                } else if check.1 > 512 {
+                    break;
+                }
+            }
+
+            if !exited_with_error {
+                // Start proběhl v pořádku — uložíme ověřený backend a kodér do cache
+                if let Ok(rec) = active_arc.lock() {
+                    if rec.status.phase == "recording" {
+                        let mon_id = rec.target.monitor.id;
+                        let backend = rec.capture_backend;
+                        let encoder = rec.video_encoder;
+                        drop(rec);
+                        cache_capture_backend(&app_clone, mon_id, backend);
+                        cache_video_encoder(&app_clone, encoder);
+                    }
+                }
+                break;
+            }
+
+            // Proces FFmpeg selhal při startu — přepneme o stupeň níže bez přerušení relace
+            let mut close_border_now = false;
+            let mut close_fx_window = false;
+            let mut fatal_fallback_error: Option<(DesktopVideoStatus, String)> = None;
+
+            if let Ok(mut rec) = active_arc.lock() {
+                rec.current_child = None;
+                rec.started_segment_at = None;
+                if let Some(failed_seg) = rec.segments.pop() {
+                    let _ = fs::remove_file(failed_seg.path);
+                }
+
+                let next_plan = if rec.video_encoder != DesktopVideoEncoder::Libx264 {
+                    // 1) Nejprve ověříme, zda neselhal samotný GPU kodér (např. NVENC na jiném GPU než displej)
+                    rec.video_encoder = DesktopVideoEncoder::Libx264;
+                    cache_video_encoder(&app_clone, DesktopVideoEncoder::Libx264);
+                    true
+                } else if let DesktopCaptureBackend::DdaGrab {
+                    adapter_idx: None,
+                    output_idx,
+                } = rec.capture_backend
+                {
+                    // 2) Hybridní notebooky (iGPU + dGPU): zkusíme druhý DXGI adaptér (adapter 1)
+                    rec.capture_backend = DesktopCaptureBackend::DdaGrab {
+                        adapter_idx: Some(1),
+                        output_idx: if rec.target.monitor.is_primary {
+                            0
+                        } else {
+                            output_idx
+                        },
+                    };
+                    true
+                } else if matches!(rec.capture_backend, DesktopCaptureBackend::DdaGrab { .. }) {
+                    // 3) Univerzální fallback na gdigrab (bez WS_EX_LAYERED rámečku a pasivní FX vrstvy)
+                    rec.capture_backend = DesktopCaptureBackend::GdiGrab;
+                    let mon_id = rec.target.monitor.id;
+                    cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
+                    close_border_now = true;
+                    if !rec.settings.enable_webcam_pip {
+                        rec.keep_fx_overlay_open = false;
+                        rec.fx_watcher_stop.store(true, Ordering::Relaxed);
+                        close_fx_window = true;
+                    }
+                    true
+                } else {
+                    false
+                };
+
+                if next_plan {
+                    if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
+                        rec.status.phase = "error".to_string();
+                        rec.status.message = Some(err.clone());
+                        fatal_fallback_error = Some((rec.status.clone(), err));
+                    }
+                } else {
+                    let stderr_msg = read_ffmpeg_stderr_summary(&rec.last_ffmpeg_stderr);
+                    let err = if stderr_msg.is_empty() {
+                        "Záznam videa se nepodařilo spustit (FFmpeg skončil s chybou).".to_string()
+                    } else {
+                        format!("Záznam videa selhal: {stderr_msg}")
+                    };
+                    rec.status.phase = "error".to_string();
+                    rec.status.message = Some(err.clone());
+                    fatal_fallback_error = Some((rec.status.clone(), err));
+                }
+            };
+
+            if close_border_now {
+                close_native_video_border();
+            }
+            if close_fx_window {
+                if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
+                    let _ = fx_win.hide();
+                    let _ = fx_win.close();
+                }
+            }
+            if let Some((st, err)) = fatal_fallback_error {
+                close_native_video_border();
+                emit_video_status(&app_clone, &st);
+                emit_video_error(&app_clone, err);
+                return;
             }
         }
 
@@ -1815,12 +2516,13 @@ pub fn start_video_recording_workflow(
 
             let mut fatal_error: Option<String> = None;
             let mut close_fx_on_recovery = false;
+            let mut close_border_on_recovery = false;
             let status_snapshot = {
                 let Ok(mut rec) = active_arc.lock() else {
                     break;
                 };
                 if rec.status.phase == "recording" {
-                    // Kontrola, zda proces FFmpeg neočekávaně neskončil (např. DXGI_ERROR_ACCESS_LOST při přepnutí oken)
+                    // Kontrola, zda proces FFmpeg neočekávaně neskončil (např. DXGI_ERROR_ACCESS_LOST při přepnutí oken / UAC)
                     let exited_unexpectedly = rec
                         .current_child
                         .as_mut()
@@ -1841,8 +2543,10 @@ pub fn start_video_recording_workflow(
                             rec.capture_backend = DesktopCaptureBackend::GdiGrab;
                             let mon_id = rec.target.monitor.id;
                             cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
+                            close_border_on_recovery = true;
                             if !rec.settings.enable_webcam_pip {
                                 rec.keep_fx_overlay_open = false;
+                                rec.fx_watcher_stop.store(true, Ordering::Relaxed);
                                 close_fx_on_recovery = true;
                             }
                             if let Err(err) = spawn_ffmpeg_segment(&mut rec) {
@@ -1877,6 +2581,9 @@ pub fn start_video_recording_workflow(
                     None
                 }
             };
+            if close_border_on_recovery {
+                close_native_video_border();
+            }
             if close_fx_on_recovery {
                 if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
                     let _ = fx_win.hide();
@@ -1907,6 +2614,44 @@ pub fn get_current_video_status(app: &AppHandle) -> DesktopVideoStatus {
     DesktopVideoStatus::default()
 }
 
+fn ensure_audio_devices_loaded(app: &AppHandle, active_arc: &Arc<Mutex<ActiveVideoRecording>>) {
+    let (needs_probe, ffmpeg_path) = {
+        let Ok(rec) = active_arc.lock() else {
+            return;
+        };
+        (
+            rec.mic_device.is_none() && rec.loopback_device.is_none(),
+            rec.ffmpeg_path.clone(),
+        )
+    };
+    if !needs_probe {
+        return;
+    }
+
+    let devices = detect_dshow_audio_devices(&ffmpeg_path);
+    let (mic, lb) = classify_audio_devices(&devices);
+
+    if let Some(state) = app.try_state::<AppVideoState>() {
+        if let Ok(mut guard) = state.cached_ffmpeg.lock() {
+            *guard = Some(CachedFfmpegEnv {
+                ffmpeg_path,
+                audio_devices: devices,
+                default_mic: mic.clone(),
+                system_loopback: lb.clone(),
+            });
+        };
+    }
+
+    if let Ok(mut rec) = active_arc.lock() {
+        if rec.mic_device.is_none() {
+            rec.mic_device = mic;
+        }
+        if rec.loopback_device.is_none() {
+            rec.loopback_device = lb;
+        }
+    };
+}
+
 pub fn handle_video_control_command(
     app: &AppHandle,
     cmd: VideoControlCommand,
@@ -1927,21 +2672,21 @@ pub fn handle_video_control_command(
 
     match cmd {
         VideoControlCommand::ToggleLiveDraw => {
-            let (next_draw, monitor, keep_fx, session_stop_flag) = {
+            let (st, monitor, keep_fx, session_stop_flag) = {
                 let mut rec = active_arc
                     .lock()
                     .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
                 rec.status.live_draw_mode = !rec.status.live_draw_mode;
-                let st = rec.status.clone();
-                let mon = rec.target.monitor.clone();
-                let keep = rec.keep_fx_overlay_open;
-                let flag = rec.stop_flag.clone();
-                drop(rec);
-                emit_video_status(app, &st);
-                (st.live_draw_mode, mon, keep, flag)
+                (
+                    rec.status.clone(),
+                    rec.target.monitor.clone(),
+                    rec.keep_fx_overlay_open,
+                    rec.stop_flag.clone(),
+                )
             };
+            emit_video_status(app, &st);
 
-            if next_draw {
+            if st.live_draw_mode {
                 if app.get_webview_window("capture-video-fx").is_none() {
                     let _ = open_video_fx_overlay_window(app, &monitor);
                 }
@@ -1977,59 +2722,119 @@ pub fn handle_video_control_command(
             }
         }
         VideoControlCommand::ToggleMic => {
-            let mut rec = active_arc
-                .lock()
-                .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
-            if rec.mic_device.is_some() {
-                rec.status.mic_enabled = !rec.status.mic_enabled;
-                if rec.status.phase == "recording" {
-                    stop_active_ffmpeg_segment(&mut rec);
-                    let _ = spawn_ffmpeg_segment(&mut rec);
+            ensure_audio_devices_loaded(app, &active_arc);
+            let (child_to_stop, was_recording, toggled) = {
+                let mut rec = active_arc
+                    .lock()
+                    .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
+                if rec.mic_device.is_some() {
+                    rec.status.mic_enabled = !rec.status.mic_enabled;
+                    let is_rec = rec.status.phase == "recording";
+                    let child = if is_rec {
+                        take_active_ffmpeg_child(&mut rec)
+                    } else {
+                        None
+                    };
+                    (child, is_rec, true)
+                } else {
+                    (None, false, false)
                 }
-                let st = rec.status.clone();
-                drop(rec);
-                emit_video_status(app, &st);
+            };
+            if toggled {
+                if let Some(child) = child_to_stop {
+                    stop_ffmpeg_child(child);
+                }
+                let st_opt = {
+                    let mut rec = active_arc
+                        .lock()
+                        .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
+                    if was_recording && rec.status.phase == "recording" && !rec.cancelled {
+                        let _ = spawn_ffmpeg_segment(&mut rec);
+                    }
+                    Some(rec.status.clone())
+                };
+                if let Some(st) = st_opt {
+                    emit_video_status(app, &st);
+                }
             }
         }
         VideoControlCommand::ToggleSystemAudio => {
-            let mut rec = active_arc
-                .lock()
-                .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
-            if rec.loopback_device.is_some() {
-                rec.status.system_audio_enabled = !rec.status.system_audio_enabled;
-                if rec.status.phase == "recording" {
-                    stop_active_ffmpeg_segment(&mut rec);
-                    let _ = spawn_ffmpeg_segment(&mut rec);
+            ensure_audio_devices_loaded(app, &active_arc);
+            let (child_to_stop, was_recording, toggled) = {
+                let mut rec = active_arc
+                    .lock()
+                    .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
+                if rec.loopback_device.is_some() {
+                    rec.status.system_audio_enabled = !rec.status.system_audio_enabled;
+                    let is_rec = rec.status.phase == "recording";
+                    let child = if is_rec {
+                        take_active_ffmpeg_child(&mut rec)
+                    } else {
+                        None
+                    };
+                    (child, is_rec, true)
+                } else {
+                    (None, false, false)
                 }
-                let st = rec.status.clone();
-                drop(rec);
-                emit_video_status(app, &st);
+            };
+            if toggled {
+                if let Some(child) = child_to_stop {
+                    stop_ffmpeg_child(child);
+                }
+                let st_opt = {
+                    let mut rec = active_arc
+                        .lock()
+                        .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
+                    if was_recording && rec.status.phase == "recording" && !rec.cancelled {
+                        let _ = spawn_ffmpeg_segment(&mut rec);
+                    }
+                    Some(rec.status.clone())
+                };
+                if let Some(st) = st_opt {
+                    emit_video_status(app, &st);
+                }
             }
         }
         VideoControlCommand::Pause => {
-            let mut rec = active_arc
-                .lock()
-                .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
-            if rec.status.phase == "recording" {
-                stop_active_ffmpeg_segment(&mut rec);
-                rec.status.phase = "paused".to_string();
+            let child_to_stop = {
+                let mut rec = active_arc
+                    .lock()
+                    .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
+                if rec.status.phase == "recording" {
+                    rec.status.phase = "paused".to_string();
+                    take_active_ffmpeg_child(&mut rec)
+                } else {
+                    return Ok(());
+                }
+            };
+            if let Some(child) = child_to_stop {
+                stop_ffmpeg_child(child);
+            }
+            let st = {
+                let mut rec = active_arc
+                    .lock()
+                    .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
                 rec.status.elapsed_ms = rec.accumulated_ms;
                 rec.status.file_size_bytes = compute_segments_size(&rec.segments);
-                let st = rec.status.clone();
-                drop(rec);
-                update_native_video_border_paused(true);
-                emit_video_status(app, &st);
-            }
+                rec.status.clone()
+            };
+            update_native_video_border_paused(true);
+            emit_video_status(app, &st);
         }
         VideoControlCommand::Resume => {
-            let mut rec = active_arc
-                .lock()
-                .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
-            if rec.status.phase == "paused" {
-                spawn_ffmpeg_segment(&mut rec)?;
-                rec.status.phase = "recording".to_string();
-                let st = rec.status.clone();
-                drop(rec);
+            let st_opt = {
+                let mut rec = active_arc
+                    .lock()
+                    .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
+                if rec.status.phase == "paused" {
+                    spawn_ffmpeg_segment(&mut rec)?;
+                    rec.status.phase = "recording".to_string();
+                    Some(rec.status.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(st) = st_opt {
                 update_native_video_border_paused(false);
                 emit_video_status(app, &st);
             }
@@ -2041,15 +2846,19 @@ pub fn handle_video_control_command(
                     *guard = None;
                 };
             }
-            let (temp_dir, main_was_visible) = {
+            let (child_to_stop, temp_dir, main_was_visible) = {
                 let mut rec = active_arc
                     .lock()
                     .map_err(|_| "Nelze uzamknout relaci videa.".to_string())?;
                 rec.cancelled = true;
                 rec.stop_flag.store(true, Ordering::Relaxed);
-                stop_active_ffmpeg_segment(&mut rec);
-                (rec.temp_dir.clone(), rec.main_was_visible)
+                rec.fx_watcher_stop.store(true, Ordering::Relaxed);
+                let child = take_active_ffmpeg_child(&mut rec);
+                (child, rec.temp_dir.clone(), rec.main_was_visible)
             };
+            if let Some(child) = child_to_stop {
+                stop_ffmpeg_child(child);
+            }
             close_video_windows(app);
             let _ = fs::remove_dir_all(&temp_dir);
             emit_video_status(app, &DesktopVideoStatus::default());
@@ -2068,6 +2877,8 @@ pub fn handle_video_control_command(
             let app_clone = app.clone();
             thread::spawn(move || {
                 let (
+                    finalizing_status,
+                    child_to_stop,
                     ffmpeg_path,
                     temp_dir,
                     segments,
@@ -2083,12 +2894,13 @@ pub fn handle_video_control_command(
                         return;
                     };
                     rec.stop_flag.store(true, Ordering::Relaxed);
+                    rec.fx_watcher_stop.store(true, Ordering::Relaxed);
                     rec.status.phase = "finalizing".to_string();
                     let st = rec.status.clone();
-                    emit_video_status(&app_clone, &st);
-
-                    stop_active_ffmpeg_segment(&mut rec);
+                    let child = take_active_ffmpeg_child(&mut rec);
                     (
+                        st,
+                        child,
                         rec.ffmpeg_path.clone(),
                         rec.temp_dir.clone(),
                         rec.segments.clone(),
@@ -2102,11 +2914,16 @@ pub fn handle_video_control_command(
                     )
                 };
 
+                emit_video_status(&app_clone, &finalizing_status);
+                if let Some(child) = child_to_stop {
+                    stop_ffmpeg_child(child);
+                }
+
                 close_video_windows(&app_clone);
 
-                let valid_segments: Vec<PathBuf> = segments
+                let valid_segments: Vec<RecordedSegmentMeta> = segments
                     .into_iter()
-                    .filter(|p| fs::metadata(p).map(|m| m.len() > 256).unwrap_or(false))
+                    .filter(|seg| fs::metadata(&seg.path).map(|m| m.len() > 256).unwrap_or(false))
                     .collect();
 
                 if valid_segments.is_empty() {
@@ -2123,73 +2940,7 @@ pub fn handle_video_control_command(
                     return;
                 }
 
-                // Pro 1 i více fragmentovaných segmentů uděláme rychlý bez-rekódovací remux (-c copy +faststart)
-                // pro přesnou délku a plynulé přetáčení v HTML5 <video>; při selhání použijeme přímo platný segment.
-                let final_path = if valid_segments.len() == 1 {
-                    let remuxed_path = temp_dir.join("final.mp4");
-                    let remux_ok = new_silent_command(&ffmpeg_path)
-                        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-                        .arg(&valid_segments[0])
-                        .args(["-c", "copy", "-movflags", "+faststart"])
-                        .arg(&remuxed_path)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-
-                    if remux_ok
-                        && fs::metadata(&remuxed_path)
-                            .map(|m| m.len() > 256)
-                            .unwrap_or(false)
-                    {
-                        remuxed_path
-                    } else {
-                        valid_segments[0].clone()
-                    }
-                } else {
-                    let list_path = temp_dir.join("concat.txt");
-                    let merged_path = temp_dir.join("merged.mp4");
-                    let list_content: String = valid_segments
-                        .iter()
-                        .map(|p| {
-                            let escaped = p.to_string_lossy().replace('\'', "'\\''");
-                            format!("file '{escaped}'\n")
-                        })
-                        .collect();
-                    let _ = fs::write(&list_path, list_content);
-
-                    let concat_ok = new_silent_command(&ffmpeg_path)
-                        .args([
-                            "-y",
-                            "-hide_banner",
-                            "-loglevel",
-                            "error",
-                            "-f",
-                            "concat",
-                            "-safe",
-                            "0",
-                            "-i",
-                        ])
-                        .arg(&list_path)
-                        .args(["-c", "copy", "-movflags", "+faststart"])
-                        .arg(&merged_path)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-
-                    if concat_ok
-                        && fs::metadata(&merged_path)
-                            .map(|m| m.len() > 256)
-                            .unwrap_or(false)
-                    {
-                        merged_path
-                    } else {
-                        valid_segments[0].clone()
-                    }
-                };
+                let final_path = merge_recorded_segments(&ffmpeg_path, &temp_dir, &valid_segments, fps);
 
                 let size_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
                 if let Some(video_state) = app_clone.try_state::<AppVideoState>() {
@@ -2281,12 +3032,14 @@ pub fn export_desktop_video_internal(
         },
     );
 
-    let (vid_w, vid_h) = if let Some(s) = app.try_state::<AppVideoState>() {
+    let fallback_dims = if let Some(s) = app.try_state::<AppVideoState>() {
         let dims = s.last_video_dims.lock().ok().map(|d| *d);
         dims.unwrap_or((1920, 1080))
     } else {
         (1920, 1080)
     };
+    let vid_w = req.width.filter(|&w| w >= 16).unwrap_or(fallback_dims.0);
+    let vid_h = req.height.filter(|&h| h >= 16).unwrap_or(fallback_dims.1);
 
     let safe_start = req.trim_start.max(0.0);
     let safe_end = req.trim_end.max(safe_start + 0.1);
@@ -2343,9 +3096,20 @@ pub fn export_desktop_video_internal(
 
     let mut cmd = new_silent_command(&ffmpeg_path);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    cmd.args(["-ss", &format!("{safe_start:.3}"), "-i"]);
-    cmd.arg(&input_path);
-    cmd.args(["-t", &format!("{clip_duration:.3}")]);
+    if !req.blur_regions.is_empty() && safe_start > 0.0 {
+        // Přesný frame-accurate seek pro časové rozmezí rozmazaných oblastí
+        cmd.arg("-i").arg(&input_path);
+        cmd.args([
+            "-ss",
+            &format!("{safe_start:.3}"),
+            "-t",
+            &format!("{clip_duration:.3}"),
+        ]);
+    } else {
+        cmd.args(["-ss", &format!("{safe_start:.3}"), "-i"]);
+        cmd.arg(&input_path);
+        cmd.args(["-t", &format!("{clip_duration:.3}")]);
+    }
 
     let _ = app.emit(
         "snipmark://video-export-progress",
