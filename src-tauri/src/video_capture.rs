@@ -42,8 +42,8 @@ impl Default for VideoRecordingSettings {
             fps: 30,
             audio_mode: "none".to_string(),
             countdown_seconds: 3,
-            highlight_clicks: true,
-            show_keystrokes: true,
+            highlight_clicks: false,
+            show_keystrokes: false,
             enable_webcam_pip: false,
             webcam_corner: "bottom-right".to_string(),
             enable_live_annotations: true,
@@ -139,8 +139,8 @@ impl Default for DesktopVideoStatus {
             file_size_bytes: 0,
             mic_enabled: false,
             system_audio_enabled: false,
-            highlight_clicks: true,
-            show_keystrokes: true,
+            highlight_clicks: false,
+            show_keystrokes: false,
             enable_webcam_pip: false,
             webcam_corner: "bottom-right".to_string(),
             live_draw_mode: false,
@@ -221,11 +221,33 @@ enum DesktopCaptureBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum DesktopVideoEncoder {
-    Nvenc,
-    Qsv,
-    Amf,
-    MediaFoundation,
-    Libx264,
+    NvencD3d11,      // NVIDIA NVENC s přímým D3D11 vstupem z ddagrab (0 CPU kopií)
+    Nvenc,           // NVIDIA NVENC se staženým NV12 vstupem (hybridní iGPU+dGPU nebo gdigrab)
+    AmfD3d11Nv12,    // AMD AMF s GPU konverzí scale_d3d11=format=nv12 (0 CPU kopií)
+    AmfD3d11Direct,  // AMD AMF s přímým D3D11 BGRA vstupem z ddagrab (0 CPU kopií)
+    Amf,             // AMD AMF se softwarovým NV12 vstupem (gdigrab nebo starší FFmpeg)
+    Qsv,             // Intel QuickSync H.264
+    MediaFoundation, // Windows Media Foundation H.264
+    Libx264,         // Vícevláknový CPU x264 (ultrafast, bez zerolatency)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbedEncoderConfig {
+    encoder: DesktopVideoEncoder,
+    amf_low_latency: bool,
+    supports_scale_d3d11: bool,
+    supports_mux_thread_queue_size: bool,
+}
+
+impl Default for ProbedEncoderConfig {
+    fn default() -> Self {
+        Self {
+            encoder: DesktopVideoEncoder::Libx264,
+            amf_low_latency: false,
+            supports_scale_d3d11: false,
+            supports_mux_thread_queue_size: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -241,7 +263,8 @@ struct ActiveVideoRecording {
     target: VideoCaptureTarget,
     settings: VideoRecordingSettings,
     capture_backend: DesktopCaptureBackend,
-    video_encoder: DesktopVideoEncoder,
+    encoder_config: ProbedEncoderConfig,
+    hud_overlaps_capture: bool,
     keep_fx_overlay_open: bool,
     fx_watcher_stop: Arc<AtomicBool>,
     mic_device: Option<String>,
@@ -280,8 +303,130 @@ pub struct AppVideoState {
     media_server: Mutex<Option<LocalMediaServerState>>,
     cached_ffmpeg: Mutex<Option<CachedFfmpegEnv>>,
     cached_backends: Mutex<HashMap<u32, DesktopCaptureBackend>>,
-    cached_encoder: Mutex<Option<DesktopVideoEncoder>>,
+    cached_encoder_configs: Mutex<HashMap<u32, ProbedEncoderConfig>>,
     pending_ready_video: Mutex<Option<DesktopVideoReadyPayload>>,
+}
+
+#[cfg(target_os = "windows")]
+static HIGH_RES_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn enable_windows_high_res_timer() {
+    if !HIGH_RES_TIMER_ACTIVE.swap(true, Ordering::SeqCst) {
+        unsafe {
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn disable_windows_high_res_timer() {
+    if HIGH_RES_TIMER_ACTIVE.swap(false, Ordering::SeqCst) {
+        unsafe {
+            windows_sys::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn enable_windows_high_res_timer() {}
+
+#[cfg(not(target_os = "windows"))]
+fn disable_windows_high_res_timer() {}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy)]
+struct DxgiMonitorMatch {
+    adapter_idx: u32,
+    output_idx: u32,
+    vendor_id: u32,
+    is_rotated_portrait: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn find_dxgi_output_for_monitor(monitor: &MonitorInfo) -> Option<DxgiMonitorMatch> {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE270,
+    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+    let target_cx = monitor.x + (monitor.width as i32) / 2;
+    let target_cy = monitor.y + (monitor.height as i32) / 2;
+    let mut center_fallback: Option<DxgiMonitorMatch> = None;
+
+    for adapter_idx in 0..16u32 {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+            break;
+        };
+        let vendor_id = unsafe { adapter.GetDesc1() }
+            .map(|d| d.VendorId)
+            .unwrap_or(0);
+
+        for output_idx in 0..16u32 {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+
+            let rc = desc.DesktopCoordinates;
+            let w = (rc.right - rc.left).max(0) as u32;
+            let h = (rc.bottom - rc.top).max(0) as u32;
+            let is_rotated_portrait = desc.Rotation == DXGI_MODE_ROTATION_ROTATE90
+                || desc.Rotation == DXGI_MODE_ROTATION_ROTATE270;
+
+            let candidate = DxgiMonitorMatch {
+                adapter_idx,
+                output_idx,
+                vendor_id,
+                is_rotated_portrait,
+            };
+
+            if (rc.left - monitor.x).abs() <= 2
+                && (rc.top - monitor.y).abs() <= 2
+                && w.abs_diff(monitor.width) <= 2
+                && h.abs_diff(monitor.height) <= 2
+            {
+                return Some(candidate);
+            }
+
+            if center_fallback.is_none()
+                && target_cx >= rc.left
+                && target_cx < rc.right
+                && target_cy >= rc.top
+                && target_cy < rc.bottom
+            {
+                center_fallback = Some(candidate);
+            }
+        }
+    }
+
+    center_fallback
+}
+
+#[cfg(target_os = "windows")]
+fn detect_dxgi_adapter_vendor(adapter_idx: u32) -> u32 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return 0;
+    };
+    let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+        return 0;
+    };
+    unsafe { adapter.GetDesc1() }
+        .map(|d| d.VendorId)
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_dxgi_adapter_vendor(_adapter_idx: u32) -> u32 {
+    0
 }
 
 fn new_silent_command(program: &Path) -> Command {
@@ -429,18 +574,130 @@ fn classify_audio_devices(devices: &[String]) -> (Option<String>, Option<String>
     (mic, loopback)
 }
 
-fn cache_video_encoder(app: &AppHandle, encoder: DesktopVideoEncoder) {
+fn cache_encoder_config(app: &AppHandle, adapter_key: u32, cfg: ProbedEncoderConfig) {
     if let Some(state) = app.try_state::<AppVideoState>() {
-        if let Ok(mut guard) = state.cached_encoder.lock() {
-            *guard = Some(encoder);
+        if let Ok(mut guard) = state.cached_encoder_configs.lock() {
+            guard.insert(adapter_key, cfg);
         };
     }
 }
 
-fn get_cached_video_encoder(app: &AppHandle) -> Option<DesktopVideoEncoder> {
+fn get_cached_encoder_config(app: &AppHandle, adapter_key: u32) -> Option<ProbedEncoderConfig> {
     let state = app.try_state::<AppVideoState>()?;
-    let val = state.cached_encoder.lock().ok().and_then(|g| *g);
+    let val = state
+        .cached_encoder_configs
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&adapter_key).copied());
     val
+}
+
+#[cfg(target_os = "windows")]
+fn test_ffmpeg_mux_thread_queue_size(ffmpeg_path: &Path) -> bool {
+    new_silent_command(ffmpeg_path)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=mono",
+            "-frames:a",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            "-thread_queue_size",
+            "64",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn test_ffmpeg_d3d11_filter(ffmpeg_path: &Path, adapter_idx: u32, filter_chain: &str) -> bool {
+    let hw_spec = if adapter_idx == 0 {
+        "d3d11va=dda".to_string()
+    } else {
+        format!("d3d11va=dda:{adapter_idx}")
+    };
+    new_silent_command(ffmpeg_path)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            &hw_spec,
+            "-filter_hw_device",
+            "dda",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:r=30:d=0.1",
+            "-frames:v",
+            "1",
+            "-vf",
+            filter_chain,
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn test_ffmpeg_d3d11_encoder(
+    ffmpeg_path: &Path,
+    adapter_idx: u32,
+    filter_tail: &str,
+    encoder_args: &[&str],
+) -> bool {
+    let hw_spec = if adapter_idx == 0 {
+        "d3d11va=dda".to_string()
+    } else {
+        format!("d3d11va=dda:{adapter_idx}")
+    };
+    let vf = if filter_tail.is_empty() {
+        "format=bgra,hwupload".to_string()
+    } else {
+        format!("format=bgra,hwupload,{filter_tail}")
+    };
+    let mut cmd = new_silent_command(ffmpeg_path);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-init_hw_device",
+        &hw_spec,
+        "-filter_hw_device",
+        "dda",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:r=30:d=0.1",
+        "-frames:v",
+        "1",
+        "-vf",
+        &vf,
+    ]);
+    cmd.args(encoder_args);
+    cmd.args(["-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -468,7 +725,12 @@ fn test_ffmpeg_encoder(ffmpeg_path: &Path, encoder_args: &[&str]) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn probe_best_video_encoder(ffmpeg_path: &Path) -> DesktopVideoEncoder {
+fn probe_encoder_for_adapter(
+    ffmpeg_path: &Path,
+    adapter_idx: u32,
+    vendor_id: u32,
+) -> ProbedEncoderConfig {
+    let supports_mux_thread_queue_size = test_ffmpeg_mux_thread_queue_size(ffmpeg_path);
     let encoders_out = match new_silent_command(ffmpeg_path)
         .args(["-hide_banner", "-encoders"])
         .stdout(Stdio::piped())
@@ -476,50 +738,211 @@ fn probe_best_video_encoder(ffmpeg_path: &Path) -> DesktopVideoEncoder {
         .output()
     {
         Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
-        Err(_) => return DesktopVideoEncoder::Libx264,
+        Err(_) => {
+            return ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::Libx264,
+                amf_low_latency: false,
+                supports_scale_d3d11: false,
+                supports_mux_thread_queue_size,
+            };
+        }
     };
 
-    if encoders_out.contains("h264_nvenc")
-        && test_ffmpeg_encoder(
-            ffmpeg_path,
-            &["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
-        )
-    {
-        return DesktopVideoEncoder::Nvenc;
+    let has_nvenc = encoders_out.contains("h264_nvenc");
+    let has_amf = encoders_out.contains("h264_amf");
+    let has_qsv = encoders_out.contains("h264_qsv");
+    let has_mf = encoders_out.contains("h264_mf");
+
+    let nvenc_args: &[&str] = &[
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p1",
+        "-tune",
+        "ll",
+        "-rc",
+        "vbr",
+        "-cq",
+        "23",
+        "-b:v",
+        "0",
+    ];
+    let amf_ll_args: &[&str] = &[
+        "-c:v",
+        "h264_amf",
+        "-usage",
+        "lowlatency",
+        "-quality",
+        "speed",
+        "-rc",
+        "cqp",
+        "-qp_i",
+        "22",
+        "-qp_p",
+        "22",
+    ];
+    let amf_tc_args: &[&str] = &[
+        "-c:v",
+        "h264_amf",
+        "-usage",
+        "transcoding",
+        "-quality",
+        "speed",
+        "-rc",
+        "cqp",
+        "-qp_i",
+        "22",
+        "-qp_p",
+        "22",
+    ];
+
+    // 1) Nejprve zkusíme 100% GPU D3D11 Zero-Copy cestu přímo na adaptéru, který vykresluje monitor.
+    // Na AMD (0x1002) testujeme AMF jako první (šetří spouštění neúspěšných procesů NVENC/QSV
+    // a na hybridních AMD iGPU + NVIDIA dGPU noteboocích udrží celý záznam v GPU paměti AMD adaptéru).
+    let try_amf_d3d11 = || -> Option<ProbedEncoderConfig> {
+        if !has_amf {
+            return None;
+        }
+        if test_ffmpeg_d3d11_encoder(ffmpeg_path, adapter_idx, "scale_d3d11=format=nv12", amf_ll_args)
+        {
+            return Some(ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::AmfD3d11Nv12,
+                amf_low_latency: true,
+                supports_scale_d3d11: true,
+                supports_mux_thread_queue_size,
+            });
+        }
+        if test_ffmpeg_d3d11_encoder(ffmpeg_path, adapter_idx, "scale_d3d11=format=nv12", amf_tc_args)
+        {
+            return Some(ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::AmfD3d11Nv12,
+                amf_low_latency: false,
+                supports_scale_d3d11: true,
+                supports_mux_thread_queue_size,
+            });
+        }
+        if test_ffmpeg_d3d11_encoder(ffmpeg_path, adapter_idx, "", amf_ll_args) {
+            return Some(ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::AmfD3d11Direct,
+                amf_low_latency: true,
+                supports_scale_d3d11: false,
+                supports_mux_thread_queue_size,
+            });
+        }
+        if test_ffmpeg_d3d11_encoder(ffmpeg_path, adapter_idx, "", amf_tc_args) {
+            return Some(ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::AmfD3d11Direct,
+                amf_low_latency: false,
+                supports_scale_d3d11: false,
+                supports_mux_thread_queue_size,
+            });
+        }
+        None
+    };
+
+    let try_nvenc_d3d11 = || -> Option<ProbedEncoderConfig> {
+        if has_nvenc && test_ffmpeg_d3d11_encoder(ffmpeg_path, adapter_idx, "", nvenc_args) {
+            return Some(ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::NvencD3d11,
+                amf_low_latency: false,
+                supports_scale_d3d11: true,
+                supports_mux_thread_queue_size,
+            });
+        }
+        None
+    };
+
+    if vendor_id == 0x1002 {
+        if let Some(cfg) = try_amf_d3d11() {
+            return cfg;
+        }
+        if let Some(cfg) = try_nvenc_d3d11() {
+            return cfg;
+        }
+    } else if vendor_id == 0x10DE {
+        if let Some(cfg) = try_nvenc_d3d11() {
+            return cfg;
+        }
+        if let Some(cfg) = try_amf_d3d11() {
+            return cfg;
+        }
+    } else {
+        if let Some(cfg) = try_nvenc_d3d11() {
+            return cfg;
+        }
+        if let Some(cfg) = try_amf_d3d11() {
+            return cfg;
+        }
     }
 
-    if encoders_out.contains("h264_qsv")
+    // 2) Pokud není dostupné přímé D3D11 zero-copy (např. Intel iGPU nebo hybridní Optimus displej),
+    // ověříme, zda adaptér umí převést BGRA -> NV12 na GPU přes scale_d3d11 před hwdownload.
+    let supports_scale_d3d11 = test_ffmpeg_d3d11_filter(
+        ffmpeg_path,
+        adapter_idx,
+        "format=bgra,hwupload,scale_d3d11=format=nv12,hwdownload,format=nv12",
+    );
+
+    // Na AMD preferujeme AMF, na Intelu QSV/NVENC dGPU, jinak NVENC -> QSV -> AMF -> MF -> Libx264
+    let try_amf_sw = || -> Option<ProbedEncoderConfig> {
+        if !has_amf {
+            return None;
+        }
+        if test_ffmpeg_encoder(ffmpeg_path, amf_ll_args) {
+            return Some(ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::Amf,
+                amf_low_latency: true,
+                supports_scale_d3d11,
+                supports_mux_thread_queue_size,
+            });
+        }
+        if test_ffmpeg_encoder(ffmpeg_path, amf_tc_args) {
+            return Some(ProbedEncoderConfig {
+                encoder: DesktopVideoEncoder::Amf,
+                amf_low_latency: false,
+                supports_scale_d3d11,
+                supports_mux_thread_queue_size,
+            });
+        }
+        None
+    };
+
+    if vendor_id == 0x1002 {
+        if let Some(cfg) = try_amf_sw() {
+            return cfg;
+        }
+    }
+
+    if has_nvenc && test_ffmpeg_encoder(ffmpeg_path, nvenc_args) {
+        return ProbedEncoderConfig {
+            encoder: DesktopVideoEncoder::Nvenc,
+            amf_low_latency: false,
+            supports_scale_d3d11,
+            supports_mux_thread_queue_size,
+        };
+    }
+
+    if has_qsv
         && test_ffmpeg_encoder(
             ffmpeg_path,
             &["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23"],
         )
     {
-        return DesktopVideoEncoder::Qsv;
+        return ProbedEncoderConfig {
+            encoder: DesktopVideoEncoder::Qsv,
+            amf_low_latency: false,
+            supports_scale_d3d11,
+            supports_mux_thread_queue_size,
+        };
     }
 
-    if encoders_out.contains("h264_amf")
-        && test_ffmpeg_encoder(
-            ffmpeg_path,
-            &[
-                "-c:v",
-                "h264_amf",
-                "-usage",
-                "transcoding",
-                "-quality",
-                "speed",
-                "-rc",
-                "cqp",
-                "-qp_i",
-                "22",
-                "-qp_p",
-                "22",
-            ],
-        )
-    {
-        return DesktopVideoEncoder::Amf;
+    if vendor_id != 0x1002 {
+        if let Some(cfg) = try_amf_sw() {
+            return cfg;
+        }
     }
 
-    if encoders_out.contains("h264_mf")
+    if has_mf
         && test_ffmpeg_encoder(
             ffmpeg_path,
             &[
@@ -534,15 +957,29 @@ fn probe_best_video_encoder(ffmpeg_path: &Path) -> DesktopVideoEncoder {
             ],
         )
     {
-        return DesktopVideoEncoder::MediaFoundation;
+        return ProbedEncoderConfig {
+            encoder: DesktopVideoEncoder::MediaFoundation,
+            amf_low_latency: false,
+            supports_scale_d3d11,
+            supports_mux_thread_queue_size,
+        };
     }
 
-    DesktopVideoEncoder::Libx264
+    ProbedEncoderConfig {
+        encoder: DesktopVideoEncoder::Libx264,
+        amf_low_latency: false,
+        supports_scale_d3d11,
+        supports_mux_thread_queue_size,
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn probe_best_video_encoder(_ffmpeg_path: &Path) -> DesktopVideoEncoder {
-    DesktopVideoEncoder::Libx264
+fn probe_encoder_for_adapter(
+    _ffmpeg_path: &Path,
+    _adapter_idx: u32,
+    _vendor_id: u32,
+) -> ProbedEncoderConfig {
+    ProbedEncoderConfig::default()
 }
 
 pub fn check_desktop_ffmpeg_info(app: &AppHandle) -> DesktopFfmpegCheck {
@@ -574,13 +1011,14 @@ pub fn check_desktop_ffmpeg_info(app: &AppHandle) -> DesktopFfmpegCheck {
         };
     };
 
-    // Předehřejeme detekci GPU H.264 kodéru na pozadí, aby nahrávání odstartovalo bez čekání
-    if get_cached_video_encoder(app).is_none() {
+    // Předehřejeme detekci GPU H.264 kodéru pro primární adaptér 0 na pozadí, aby nahrávání odstartovalo bez čekání
+    if get_cached_encoder_config(app, 0).is_none() {
         let app_for_enc = app.clone();
         let ff_for_enc = ffmpeg_path.clone();
         thread::spawn(move || {
-            let best = probe_best_video_encoder(&ff_for_enc);
-            cache_video_encoder(&app_for_enc, best);
+            let vendor = detect_dxgi_adapter_vendor(0);
+            let best = probe_encoder_for_adapter(&ff_for_enc, 0, vendor);
+            cache_encoder_config(&app_for_enc, 0, best);
         });
     }
 
@@ -1175,6 +1613,7 @@ fn close_native_video_border() {}
 // =========================================================================
 
 pub fn close_video_windows(app: &AppHandle) {
+    disable_windows_high_res_timer();
     close_native_video_border();
     for label in ["capture-video-hud", "capture-video-fx"] {
         if let Some(win) = app.get_webview_window(label) {
@@ -1184,11 +1623,18 @@ pub fn close_video_windows(app: &AppHandle) {
     }
 }
 
-fn open_video_hud_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<(), String> {
+fn open_video_hud_window(
+    app: &AppHandle,
+    target: &VideoCaptureTarget,
+    even_w: u32,
+    even_h: u32,
+    use_gdigrab: bool,
+) -> Result<bool, String> {
     if let Some(existing) = app.get_webview_window("capture-video-hud") {
         let _ = existing.close();
     }
 
+    let monitor = &target.monitor;
     let hud_w: u32 = 472;
     let hud_h: u32 = 54;
 
@@ -1207,20 +1653,66 @@ fn open_video_hud_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<(), S
     .build()
     .map_err(|e| format!("Nepodařilo se otevřít ovládací lištu videa: {e}"))?;
 
-    // Vyloučíme ovládací HUD ze záznamu obrazovky (WDA_EXCLUDEFROMCAPTURE na Windows 10/11)
-    let _ = win.set_content_protected(true);
-
     let scale = win.scale_factor().unwrap_or(1.0);
     let phys_w = ((hud_w as f64) * scale).round() as i32;
     let phys_h = ((hud_h as f64) * scale).round() as i32;
     let margin = (20.0 * scale).round() as i32;
     let taskbar_pad = (52.0 * scale).round() as i32;
-    let px = (monitor.x + (monitor.width as i32) - phys_w - margin).max(monitor.x + 8);
-    let py =
-        (monitor.y + (monitor.height as i32) - phys_h - margin - taskbar_pad).max(monitor.y + 8);
+
+    let mon_left = monitor.x;
+    let mon_top = monitor.y;
+    let mon_right = monitor.x + (monitor.width as i32);
+    let mon_bottom = monitor.y + (monitor.height as i32);
+
+    let cap_left = target.x;
+    let cap_top = target.y;
+    let cap_right = target.x + (even_w as i32);
+    let cap_bottom = target.y + (even_h as i32);
+
+    let rects_overlap = |ax: i32, ay: i32, aw: i32, ah: i32| -> bool {
+        ax < cap_right && (ax + aw) > cap_left && ay < cap_bottom && (ay + ah) > cap_top
+    };
+
+    let mut px = (mon_right - phys_w - margin).max(mon_left + 8);
+    let mut py = (mon_bottom - phys_h - margin - taskbar_pad).max(mon_top + 8);
+
+    // Při nahrávání výřezu nebo okna umístíme HUD přednostně MIMO nahrávaný obdélník
+    if rects_overlap(px, py, phys_w, phys_h) {
+        let gap = (12.0 * scale).round() as i32;
+        let max_x = (mon_right - phys_w - 8).max(mon_left + 8);
+        let max_y = (mon_bottom - taskbar_pad - phys_h).max(mon_top + 8);
+        let aligned_x = (cap_right - phys_w).clamp(mon_left + 8, max_x);
+        let aligned_y = (cap_bottom - phys_h).clamp(mon_top + 8, max_y);
+
+        let candidates = [
+            (aligned_x, cap_bottom + gap),
+            (aligned_x, cap_top - phys_h - gap),
+            (cap_right + gap, aligned_y),
+            (cap_left - phys_w - gap, aligned_y),
+        ];
+
+        for (cx, cy) in candidates {
+            if cx >= mon_left + 8
+                && cx + phys_w <= mon_right - 8
+                && cy >= mon_top + 8
+                && cy + phys_h <= mon_bottom - taskbar_pad
+                && !rects_overlap(cx, cy, phys_w, phys_h)
+            {
+                px = cx;
+                py = cy;
+                break;
+            }
+        }
+    }
+
+    let overlaps = rects_overlap(px, py, phys_w, phys_h);
+    // U ddagrab vyloučíme HUD hardwarově v DWM (0 ms režie); u gdigrab zapneme WDA_EXCLUDEFROMCAPTURE
+    // jen tehdy, když HUD leží přímo uvnitř snímané oblasti, aby nebrzdil GDI BitBlt.
+    let _ = win.set_content_protected(!use_gdigrab || overlaps);
+
     let _ = win.set_position(PhysicalPosition::new(px, py));
     let _ = win.show();
-    Ok(())
+    Ok(overlaps)
 }
 
 fn open_video_fx_overlay_window(app: &AppHandle, monitor: &MonitorInfo) -> Result<(), String> {
@@ -1403,11 +1895,11 @@ fn spawn_windows_input_fx_watcher(
 fn select_initial_capture_backend(
     app: &AppHandle,
     target: &VideoCaptureTarget,
-) -> DesktopCaptureBackend {
+) -> (DesktopCaptureBackend, u32, u32) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (app, target);
-        return DesktopCaptureBackend::GdiGrab;
+        return (DesktopCaptureBackend::GdiGrab, 0, 0);
     }
 
     #[cfg(target_os = "windows")]
@@ -1417,13 +1909,23 @@ fn select_initial_capture_backend(
         let even_w = (target.width & !1).max(16);
         let even_h = (target.height & !1).max(16);
 
+        let dxgi_match = find_dxgi_output_for_monitor(&target.monitor);
+        let matched_adapter = dxgi_match.map(|m| m.adapter_idx).unwrap_or(0);
+        let matched_vendor = dxgi_match
+            .map(|m| m.vendor_id)
+            .unwrap_or_else(|| detect_dxgi_adapter_vendor(0));
+
         // Pokud oblast přesahuje hranice jediného monitoru, použijeme kompatibilní gdigrab
         if rel_x < 0
             || rel_y < 0
             || (rel_x as u32).saturating_add(even_w) > target.monitor.width
             || (rel_y as u32).saturating_add(even_h) > target.monitor.height
         {
-            return DesktopCaptureBackend::GdiGrab;
+            return (
+                DesktopCaptureBackend::GdiGrab,
+                matched_adapter,
+                matched_vendor,
+            );
         }
 
         // Pokud už známe ověřený backend z cache, vrátíme ho za 0 ms
@@ -1434,28 +1936,57 @@ fn select_initial_capture_backend(
                 .ok()
                 .and_then(|map| map.get(&target.monitor.id).copied());
             if let Some(backend) = cached {
-                return backend;
+                let eff_adapter = match backend {
+                    DesktopCaptureBackend::DdaGrab {
+                        adapter_idx: Some(a),
+                        ..
+                    } => a,
+                    _ => matched_adapter,
+                };
+                return (backend, eff_adapter, matched_vendor);
             }
         }
 
-        // Na primárním monitoru použijeme GPU ddagrab (output_idx=0), na sekundárních monitorech
-        // zkusíme odpovídající DXGI output_idx (při selhání zkusíme druhý GPU adaptér a poté gdigrab).
-        if target.monitor.is_primary {
-            DesktopCaptureBackend::DdaGrab {
-                adapter_idx: None,
-                output_idx: 0,
+        // Přesné spárování vybraného monitoru s DXGI (adapter_idx, output_idx) podle fyzických souřadnic
+        if let Some(m) = dxgi_match {
+            if m.is_rotated_portrait {
+                // FFmpeg ddagrab vrací neotočené souřadnice na 90°/270° portrait displeji -> bezpečný gdigrab
+                return (
+                    DesktopCaptureBackend::GdiGrab,
+                    m.adapter_idx,
+                    m.vendor_id,
+                );
             }
-        } else {
-            let guessed_idx = if target.monitor.index >= 2 {
-                (target.monitor.index - 1) as u32
-            } else {
-                1
-            };
-            DesktopCaptureBackend::DdaGrab {
-                adapter_idx: None,
-                output_idx: guessed_idx,
-            }
+            return (
+                DesktopCaptureBackend::DdaGrab {
+                    adapter_idx: if m.adapter_idx == 0 {
+                        None
+                    } else {
+                        Some(m.adapter_idx)
+                    },
+                    output_idx: m.output_idx,
+                },
+                m.adapter_idx,
+                m.vendor_id,
+            );
         }
+
+        // Nouzový odhad pokud by DXGI enumerace nebyla k dispozici
+        let fallback_output = if target.monitor.is_primary {
+            0
+        } else if target.monitor.index >= 2 {
+            (target.monitor.index - 1) as u32
+        } else {
+            1
+        };
+        (
+            DesktopCaptureBackend::DdaGrab {
+                adapter_idx: None,
+                output_idx: fallback_output,
+            },
+            0,
+            matched_vendor,
+        )
     }
 }
 
@@ -1490,7 +2021,8 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
         let even_h = (rec.target.height & !1).max(16);
         let fps = rec.settings.fps.clamp(6, 60);
         let fps_str = fps.to_string();
-        let gop_str = (fps * 2).max(12).to_string();
+        let gop_str = fps.max(12).to_string();
+        let enc_cfg = rec.encoder_config;
 
         if let Ok(mut err_buf) = rec.last_ffmpeg_stderr.lock() {
             err_buf.clear();
@@ -1513,8 +2045,12 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
         let mut cmd = new_silent_command(&rec.ffmpeg_path);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
 
-        // Video + audio vstupy: primárně GPU Desktop Duplication (ddagrab) přes -init_hw_device d3d11va,
-        // s nulovým kopírováním přímo do h264_nvenc na NVIDIA GPU, jinak spolehlivý gdigrab.
+        // Video + audio vstupy:
+        // 1) Každý dshow audio vstup má -audio_buffer_size 25 (25 ms = 40 paketů/s místo výchozích
+        //    500 ms = 2 pakety/s), takže plánovač FFmpeg 8 (SCHEDULE_TOLERANCE = 100 ms) NIKDY nepřiškrtí video.
+        // 2) ddagrab běží vždy ve VLASTNÍM samostatném -filter_complex bez audio vstupů (vlastní filter_thread),
+        //    takže čtení obrazovky nikdy nečeká v blokujícím tq_receive() na paket ze zvukové karty.
+        // 3) Na AMD (h264_amf) i NVIDIA (h264_nvenc) zůstávají snímky přímo v D3D11 GPU paměti bez hwdownload.
         let use_d3d11_zero_copy: bool;
         match rec.capture_backend {
             DesktopCaptureBackend::DdaGrab {
@@ -1549,11 +2085,12 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     cmd.args(["-init_hw_device", "d3d11va=dda", "-filter_hw_device", "dda"]);
                 }
 
-                // Audio vstupy při ddagrab -filter_complex mají indexy 0 (a případně 1)
                 for dev in &audio_inputs {
                     cmd.args([
                         "-f",
                         "dshow",
+                        "-audio_buffer_size",
+                        "25",
                         "-rtbufsize",
                         "64M",
                         "-i",
@@ -1561,30 +2098,53 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     ]);
                 }
 
-                // allow_fallback=1 brání selhání na 10bit/HDR/ACM displejích Windows 11;
-                // dup_frames je od FFmpeg 6.1 výchozí (1) a vynechání zajišťuje kompatibilitu i s FFmpeg 6.0.
                 let dda_src = format!(
                     "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1:output_fmt=bgra:allow_fallback=1:offset_x={rel_x}:offset_y={rel_y}:video_size={dda_w}x{dda_h}"
                 );
 
-                // NVIDIA NVENC dokáže kódovat přímo D3D11 GPU texturu bez hwdownload kopie do RAM
-                use_d3d11_zero_copy = rec.video_encoder == DesktopVideoEncoder::Nvenc;
-                let video_chain = if use_d3d11_zero_copy {
-                    format!("{dda_src}[vout]")
-                } else {
-                    format!("{dda_src},hwdownload,format=bgra[vout]")
+                let video_chain = match enc_cfg.encoder {
+                    DesktopVideoEncoder::NvencD3d11 | DesktopVideoEncoder::AmfD3d11Direct => {
+                        use_d3d11_zero_copy = true;
+                        format!("{dda_src}[vout]")
+                    }
+                    DesktopVideoEncoder::AmfD3d11Nv12 => {
+                        use_d3d11_zero_copy = true;
+                        format!("{dda_src},scale_d3d11=format=nv12[vout]")
+                    }
+                    _ => {
+                        use_d3d11_zero_copy = false;
+                        if enc_cfg.supports_scale_d3d11 {
+                            format!("{dda_src},scale_d3d11=format=nv12,hwdownload,format=nv12[vout]")
+                        } else {
+                            format!("{dda_src},hwdownload,format=bgra[vout]")
+                        }
+                    }
                 };
 
+                // Samostatný filtergraph výhradně pro video (0 vstupů -> nikdy neblokuje na zvuku)
+                cmd.args(["-filter_complex", &video_chain]);
+
                 if audio_inputs.len() == 2 {
-                    let fc = format!(
-                        "{video_chain};[0:a]aresample=async=1:first_pts=0[a1];[1:a]aresample=async=1:first_pts=0[a2];[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0[aout]"
-                    );
-                    cmd.args(["-filter_complex", &fc, "-map", "[vout]", "-map", "[aout]"]);
+                    // Druhý zcela nezávislý filtergraph (vlastní vlákno) pro mix mikrofonu a systému
+                    cmd.args([
+                        "-filter_complex",
+                        "[0:a]aresample=async=1:first_pts=0[a1];[1:a]aresample=async=1:first_pts=0[a2];[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0[aout]",
+                        "-map",
+                        "[vout]",
+                        "-map",
+                        "[aout]",
+                    ]);
                 } else if audio_inputs.len() == 1 {
-                    let fc = format!("{video_chain};[0:a]aresample=async=1:first_pts=0[aout]");
-                    cmd.args(["-filter_complex", &fc, "-map", "[vout]", "-map", "[aout]"]);
+                    cmd.args([
+                        "-map",
+                        "[vout]",
+                        "-map",
+                        "0:a:0",
+                        "-af",
+                        "aresample=async=1:first_pts=0",
+                    ]);
                 } else {
-                    cmd.args(["-filter_complex", &video_chain, "-map", "[vout]", "-an"]);
+                    cmd.args(["-map", "[vout]", "-an"]);
                 }
             }
             DesktopCaptureBackend::GdiGrab => {
@@ -1610,6 +2170,8 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     cmd.args([
                         "-f",
                         "dshow",
+                        "-audio_buffer_size",
+                        "25",
                         "-rtbufsize",
                         "64M",
                         "-i",
@@ -1644,10 +2206,9 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
             cmd.args(["-filter_threads", "0", "-sws_flags", "fast_bilinear"]);
         }
 
-        // Výběr kodéru: GPU HW kodér (NVENC/QSV/AMF/MediaFoundation) nebo plně vícevláknový libx264
-        // (BEZ -tune zerolatency, které vypíná frame-level multithreading a zasekává živé snímání).
-        match rec.video_encoder {
-            DesktopVideoEncoder::Nvenc => {
+        // Výběr kodéru: GPU HW kodér (NVENC / AMD AMF / Intel QSV / MediaFoundation) nebo vícevláknový libx264
+        match enc_cfg.encoder {
+            DesktopVideoEncoder::NvencD3d11 | DesktopVideoEncoder::Nvenc => {
                 cmd.args([
                     "-c:v",
                     "h264_nvenc",
@@ -1668,24 +2229,19 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     cmd.args(["-pix_fmt", "nv12"]);
                 }
             }
-            DesktopVideoEncoder::Qsv => {
-                cmd.args([
-                    "-c:v",
-                    "h264_qsv",
-                    "-preset",
-                    "veryfast",
-                    "-global_quality",
-                    "23",
-                    "-pix_fmt",
-                    "nv12",
-                ]);
-            }
-            DesktopVideoEncoder::Amf => {
+            DesktopVideoEncoder::AmfD3d11Nv12
+            | DesktopVideoEncoder::AmfD3d11Direct
+            | DesktopVideoEncoder::Amf => {
+                let amf_usage = if enc_cfg.amf_low_latency {
+                    "lowlatency"
+                } else {
+                    "transcoding"
+                };
                 cmd.args([
                     "-c:v",
                     "h264_amf",
                     "-usage",
-                    "transcoding",
+                    amf_usage,
                     "-quality",
                     "speed",
                     "-rc",
@@ -1694,6 +2250,19 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
                     "22",
                     "-qp_p",
                     "22",
+                ]);
+                if !use_d3d11_zero_copy {
+                    cmd.args(["-pix_fmt", "nv12"]);
+                }
+            }
+            DesktopVideoEncoder::Qsv => {
+                cmd.args([
+                    "-c:v",
+                    "h264_qsv",
+                    "-preset",
+                    "veryfast",
+                    "-global_quality",
+                    "23",
                     "-pix_fmt",
                     "nv12",
                 ]);
@@ -1728,11 +2297,11 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
             }
         }
 
+        // VFR režim s mikrosekundovými PTS z ddagrab/gdigrab (timescale 90000) zachová každý snímek 1:1
+        // bez zbytečného zahazování/zdvojování snímků při drobném jitteru DWM kompozitoru.
         cmd.args([
             "-fps_mode",
-            "cfr",
-            "-r",
-            &fps_str,
+            "vfr",
             "-g",
             &gop_str,
             "-video_track_timescale",
@@ -1745,6 +2314,10 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
         if seg_has_audio {
             rec.has_audio = true;
             cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+        }
+
+        if enc_cfg.supports_mux_thread_queue_size {
+            cmd.args(["-thread_queue_size", "1024"]);
         }
 
         cmd.arg(&seg_path);
@@ -1789,7 +2362,7 @@ fn spawn_ffmpeg_segment(rec: &mut ActiveVideoRecording) -> Result<(), String> {
         rec.segments.push(RecordedSegmentMeta {
             path: seg_path,
             has_audio: seg_has_audio,
-            encoder: rec.video_encoder,
+            encoder: enc_cfg.encoder,
         });
         rec.current_child = Some(child);
         rec.started_segment_at = Some(Instant::now());
@@ -2115,10 +2688,6 @@ pub fn start_video_recording_workflow(
         None => (None, None),
     };
 
-    let cached_encoder = get_cached_video_encoder(&app);
-    let initial_encoder = cached_encoder.unwrap_or(DesktopVideoEncoder::Libx264);
-    let needs_encoder_probe = cached_encoder.is_none() && cfg!(target_os = "windows");
-
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -2129,7 +2698,12 @@ pub fn start_video_recording_workflow(
 
     let even_w = (target.width & !1).max(16);
     let even_h = (target.height & !1).max(16);
-    let initial_backend = select_initial_capture_backend(&app, &target);
+    let (initial_backend, target_adapter_idx, target_vendor_id) =
+        select_initial_capture_backend(&app, &target);
+
+    let cached_encoder_cfg = get_cached_encoder_config(&app, target_adapter_idx);
+    let initial_encoder_cfg = cached_encoder_cfg.unwrap_or_default();
+    let needs_encoder_probe = cached_encoder_cfg.is_none() && cfg!(target_os = "windows");
 
     let initial_status = DesktopVideoStatus {
         phase: if settings.countdown_seconds > 0 {
@@ -2169,7 +2743,8 @@ pub fn start_video_recording_workflow(
         target: target.clone(),
         settings: settings.clone(),
         capture_backend: initial_backend,
-        video_encoder: initial_encoder,
+        encoder_config: initial_encoder_cfg,
+        hud_overlaps_capture: true,
         keep_fx_overlay_open: false,
         fx_watcher_stop: fx_watcher_stop.clone(),
         mic_device,
@@ -2196,16 +2771,37 @@ pub fn start_video_recording_workflow(
         };
     }
 
+    // Přepneme Windows plánovač po dobu nahrávání z 15,625 ms na přesný 1 ms takt,
+    // aby ddagrab/gdigrab i dshow časovaly 30/60 FPS snímky bez mikro-zadrhávání.
+    enable_windows_high_res_timer();
+
     emit_video_status(&app, &initial_status);
 
     // Otevřeme ovládací HUD; nativní 1px Win32 rámeček otevíráme jen pro ddagrab (a mimo fullscreen),
     // aby při fallbacku na gdigrab nikdy nebrzdil BitBlt přes WS_EX_LAYERED / WDA_EXCLUDEFROMCAPTURE.
-    open_video_hud_window(&app, &target.monitor)?;
+    let use_gdigrab = matches!(initial_backend, DesktopCaptureBackend::GdiGrab);
+    let hud_overlaps = match open_video_hud_window(&app, &target, even_w, even_h, use_gdigrab) {
+        Ok(overlaps) => overlaps,
+        Err(err) => {
+            {
+                let state = app.state::<AppVideoState>();
+                if let Ok(mut guard) = state.active.lock() {
+                    *guard = None;
+                };
+            }
+            disable_windows_high_res_timer();
+            return Err(err);
+        }
+    };
+    if let Ok(mut rec) = active_arc.lock() {
+        rec.hud_overlaps_capture = hud_overlaps;
+    };
+
     if matches!(initial_backend, DesktopCaptureBackend::DdaGrab { .. }) {
         open_native_video_border(target.x, target.y, even_w, even_h, &target.monitor);
     }
 
-    // FX vrstvu (kliknutí / klávesy / webkamera) otevřeme souběžně s odpočtem, aby na „1“ nic nezdržovala
+    // FX vrstvu (kliknutí / klávesy / webkamera) otevřeme pouze tehdy, když ji uživatel zapnul
     let passive_fx_requested = settings.highlight_clicks || settings.show_keystrokes;
     let open_fx_now = match initial_backend {
         DesktopCaptureBackend::DdaGrab { .. } => {
@@ -2243,10 +2839,12 @@ pub fn start_video_recording_workflow(
             None
         };
 
-        // Sonda nejrychlejšího GPU kodéru na pozadí během odpočtu (pokud ještě není v cache)
+        // Sonda nejrychlejšího D3D11 zero-copy GPU kodéru přímo pro adaptér monitoru během odpočtu
         let encoder_probe_handle = if needs_encoder_probe {
             let ff = ffmpeg_for_probes.clone();
-            Some(thread::spawn(move || probe_best_video_encoder(&ff)))
+            Some(thread::spawn(move || {
+                probe_encoder_for_adapter(&ff, target_adapter_idx, target_vendor_id)
+            }))
         } else {
             None
         };
@@ -2308,17 +2906,17 @@ pub fn start_video_recording_workflow(
             }
         }
 
-        // Aplikace výsledku sondy GPU kodéru (pokud stihl doběhnout nebo u krátkého odpočtu)
+        // Aplikace výsledku sondy GPU kodéru pro daný DXGI adaptér
         if let Some(handle) = encoder_probe_handle {
-            if let Ok(best_enc) = handle.join() {
-                cache_video_encoder(&app_clone, best_enc);
+            if let Ok(best_cfg) = handle.join() {
+                cache_encoder_config(&app_clone, target_adapter_idx, best_cfg);
                 if let Ok(mut rec) = active_arc.lock() {
-                    rec.video_encoder = best_enc;
+                    rec.encoder_config = best_cfg;
                 };
             }
-        } else if let Some(cached_enc) = get_cached_video_encoder(&app_clone) {
+        } else if let Some(cached_cfg) = get_cached_encoder_config(&app_clone, target_adapter_idx) {
             if let Ok(mut rec) = active_arc.lock() {
-                rec.video_encoder = cached_enc;
+                rec.encoder_config = cached_cfg;
             };
         }
 
@@ -2351,6 +2949,7 @@ pub fn start_video_recording_workflow(
         match spawn_result {
             Ok(st) => emit_video_status(&app_clone, &st),
             Err((st, err)) => {
+                disable_windows_high_res_timer();
                 close_native_video_border();
                 emit_video_status(&app_clone, &st);
                 emit_video_error(&app_clone, err);
@@ -2358,9 +2957,9 @@ pub fn start_video_recording_workflow(
             }
         }
 
-        // Vícekroková kontrola zdraví startu (max 3 pokusy: HW kodér -> libx264 -> ddagrab adaptér 1 -> gdigrab).
+        // Vícekroková kontrola zdraví startu (zero-copy GPU -> HW kodér přes RAM -> libx264 -> ddagrab adaptér 1 -> gdigrab).
         // Jakmile segment začne zapisovat data (> 512 B) a proces žije, okamžitě pokračujeme.
-        for _attempt in 0..4 {
+        for _attempt in 0..5 {
             if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
@@ -2402,15 +3001,22 @@ pub fn start_video_recording_workflow(
             }
 
             if !exited_with_error {
-                // Start proběhl v pořádku — uložíme ověřený backend a kodér do cache
+                // Start proběhl v pořádku — uložíme ověřený backend a kodér pro adaptér do cache
                 if let Ok(rec) = active_arc.lock() {
                     if rec.status.phase == "recording" {
                         let mon_id = rec.target.monitor.id;
                         let backend = rec.capture_backend;
-                        let encoder = rec.video_encoder;
+                        let enc_cfg = rec.encoder_config;
+                        let adapter_for_cache = match backend {
+                            DesktopCaptureBackend::DdaGrab {
+                                adapter_idx: Some(a),
+                                ..
+                            } => a,
+                            _ => target_adapter_idx,
+                        };
                         drop(rec);
                         cache_capture_backend(&app_clone, mon_id, backend);
-                        cache_video_encoder(&app_clone, encoder);
+                        cache_encoder_config(&app_clone, adapter_for_cache, enc_cfg);
                     }
                 }
                 break;
@@ -2419,6 +3025,7 @@ pub fn start_video_recording_workflow(
             // Proces FFmpeg selhal při startu — přepneme o stupeň níže bez přerušení relace
             let mut close_border_now = false;
             let mut close_fx_window = false;
+            let mut relax_hud_protection_now = false;
             let mut fatal_fallback_error: Option<(DesktopVideoStatus, String)> = None;
 
             if let Ok(mut rec) = active_arc.lock() {
@@ -2438,17 +3045,32 @@ pub fn start_video_recording_workflow(
                 let next_plan = if is_audio_input_error {
                     // Chyba zvukového vstupu nesouvisí s GPU kodérem ani ddagrab — neotravujeme cache video backendu
                     false
-                } else if rec.video_encoder != DesktopVideoEncoder::Libx264 {
-                    // 1) Nejprve ověříme, zda neselhal samotný GPU kodér (např. NVENC na jiném GPU než displej)
-                    rec.video_encoder = DesktopVideoEncoder::Libx264;
-                    cache_video_encoder(&app_clone, DesktopVideoEncoder::Libx264);
+                } else if matches!(
+                    rec.encoder_config.encoder,
+                    DesktopVideoEncoder::NvencD3d11
+                        | DesktopVideoEncoder::AmfD3d11Nv12
+                        | DesktopVideoEncoder::AmfD3d11Direct
+                ) {
+                    // 1) Pokud selhal přímý D3D11 zero-copy vstup do HW kodéru, ponecháme HW kodér se stažením NV12
+                    rec.encoder_config.encoder = match rec.encoder_config.encoder {
+                        DesktopVideoEncoder::NvencD3d11 => DesktopVideoEncoder::Nvenc,
+                        _ => DesktopVideoEncoder::Amf,
+                    };
+                    rec.encoder_config.supports_scale_d3d11 = false;
+                    cache_encoder_config(&app_clone, target_adapter_idx, rec.encoder_config);
+                    true
+                } else if rec.encoder_config.encoder != DesktopVideoEncoder::Libx264 {
+                    // 2) Pokud selhal i samotný HW kodér, přepneme na vícevláknový CPU libx264
+                    rec.encoder_config.encoder = DesktopVideoEncoder::Libx264;
+                    rec.encoder_config.supports_scale_d3d11 = false;
+                    cache_encoder_config(&app_clone, target_adapter_idx, rec.encoder_config);
                     true
                 } else if let DesktopCaptureBackend::DdaGrab {
                     adapter_idx: None,
                     output_idx,
                 } = rec.capture_backend
                 {
-                    // 2) Hybridní notebooky (iGPU + dGPU): zkusíme druhý DXGI adaptér (adapter 1)
+                    // 3) Hybridní notebooky (iGPU + dGPU): zkusíme druhý DXGI adaptér (adapter 1)
                     rec.capture_backend = DesktopCaptureBackend::DdaGrab {
                         adapter_idx: Some(1),
                         output_idx: if rec.target.monitor.is_primary {
@@ -2459,11 +3081,14 @@ pub fn start_video_recording_workflow(
                     };
                     true
                 } else if matches!(rec.capture_backend, DesktopCaptureBackend::DdaGrab { .. }) {
-                    // 3) Univerzální fallback na gdigrab (bez WS_EX_LAYERED rámečku a pasivní FX vrstvy)
+                    // 4) Univerzální fallback na gdigrab (bez WS_EX_LAYERED rámečku a pasivní FX vrstvy)
                     rec.capture_backend = DesktopCaptureBackend::GdiGrab;
                     let mon_id = rec.target.monitor.id;
                     cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
                     close_border_now = true;
+                    if !rec.hud_overlaps_capture {
+                        relax_hud_protection_now = true;
+                    }
                     if !rec.settings.enable_webcam_pip {
                         rec.keep_fx_overlay_open = false;
                         rec.fx_watcher_stop.store(true, Ordering::Relaxed);
@@ -2500,6 +3125,11 @@ pub fn start_video_recording_workflow(
             if close_border_now {
                 close_native_video_border();
             }
+            if relax_hud_protection_now {
+                if let Some(hud_win) = app_clone.get_webview_window("capture-video-hud") {
+                    let _ = hud_win.set_content_protected(false);
+                }
+            }
             if close_fx_window {
                 if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
                     let _ = fx_win.hide();
@@ -2507,6 +3137,7 @@ pub fn start_video_recording_workflow(
                 }
             }
             if let Some((st, err)) = fatal_fallback_error {
+                disable_windows_high_res_timer();
                 close_native_video_border();
                 emit_video_status(&app_clone, &st);
                 emit_video_error(&app_clone, err);
@@ -2524,6 +3155,7 @@ pub fn start_video_recording_workflow(
             let mut fatal_error: Option<String> = None;
             let mut close_fx_on_recovery = false;
             let mut close_border_on_recovery = false;
+            let mut relax_hud_on_recovery = false;
             let status_snapshot = {
                 let Ok(mut rec) = active_arc.lock() else {
                     break;
@@ -2551,6 +3183,9 @@ pub fn start_video_recording_workflow(
                             let mon_id = rec.target.monitor.id;
                             cache_capture_backend(&app_clone, mon_id, DesktopCaptureBackend::GdiGrab);
                             close_border_on_recovery = true;
+                            if !rec.hud_overlaps_capture {
+                                relax_hud_on_recovery = true;
+                            }
                             if !rec.settings.enable_webcam_pip {
                                 rec.keep_fx_overlay_open = false;
                                 rec.fx_watcher_stop.store(true, Ordering::Relaxed);
@@ -2591,6 +3226,11 @@ pub fn start_video_recording_workflow(
             if close_border_on_recovery {
                 close_native_video_border();
             }
+            if relax_hud_on_recovery {
+                if let Some(hud_win) = app_clone.get_webview_window("capture-video-hud") {
+                    let _ = hud_win.set_content_protected(false);
+                }
+            }
             if close_fx_on_recovery {
                 if let Some(fx_win) = app_clone.get_webview_window("capture-video-fx") {
                     let _ = fx_win.hide();
@@ -2601,6 +3241,7 @@ pub fn start_video_recording_workflow(
                 emit_video_status(&app_clone, &st);
             }
             if let Some(err_msg) = fatal_error {
+                disable_windows_high_res_timer();
                 close_native_video_border();
                 emit_video_error(&app_clone, err_msg);
                 break;
@@ -3052,6 +3693,60 @@ pub fn export_desktop_video_internal(
     let safe_end = req.trim_end.max(safe_start + 0.1);
     let clip_duration = safe_end - safe_start;
 
+    // Bleskový bezztrátový MP4 stream-copy (-c:v copy) za ~0,05 s bez překódování,
+    // pokud uživatel nepřidal rozmazání citlivých oblastí a neořezával začátek videa.
+    if ext == "mp4" && req.blur_regions.is_empty() && safe_start <= 0.05 {
+        let _ = app.emit(
+            "snipmark://video-export-progress",
+            DesktopVideoExportProgress {
+                percent: 45,
+                stage: "Ukládám MP4 beze ztrát (přímá kopie H.264)…".to_string(),
+            },
+        );
+
+        let mut copy_cmd = new_silent_command(&ffmpeg_path);
+        copy_cmd
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&input_path)
+            .args([
+                "-t",
+                &format!("{clip_duration:.3}"),
+                "-map",
+                "0:v:0",
+            ]);
+        if req.mute_audio {
+            copy_cmd.arg("-an");
+        } else {
+            copy_cmd.args(["-map", "0:a?", "-c:a", "copy"]);
+        }
+        let copy_ok = copy_cmd
+            .args(["-c:v", "copy", "-movflags", "+faststart"])
+            .arg(&target_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if copy_ok {
+            let size_bytes = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
+            if size_bytes > 256 {
+                let _ = app.emit(
+                    "snipmark://video-export-progress",
+                    DesktopVideoExportProgress {
+                        percent: 100,
+                        stage: "Hotovo".to_string(),
+                    },
+                );
+                return Ok(DesktopVideoExportResult {
+                    saved_path: Some(target_path.to_string_lossy().to_string()),
+                    cancelled: false,
+                    size_bytes,
+                });
+            }
+        }
+    }
+
     // Sestavíme filter_complex pro všechna statická rozmazání citlivých údajů
     let mut filter_parts: Vec<String> = Vec::new();
     let mut current_v = "[0:v]".to_string();
@@ -3172,17 +3867,19 @@ pub fn export_desktop_video_internal(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                "veryfast",
+                "-threads",
+                "0",
                 "-crf",
-                "22",
+                "21",
                 "-pix_fmt",
                 "yuv420p",
                 "-fps_mode",
-                "cfr",
-                "-r",
-                &export_fps,
+                "vfr",
                 "-g",
                 &export_fps,
+                "-video_track_timescale",
+                "90000",
                 "-movflags",
                 "+faststart",
             ]);

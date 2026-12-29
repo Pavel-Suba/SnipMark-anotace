@@ -154,7 +154,10 @@ export default function DesktopVideoFxOverlay() {
   }, [status?.liveDrawMode]);
 
   // On-demand animační smyčka: běží pouze po dobu aktivního kliku, klávesy nebo tahu (0 % zátěž v klidu)
+  // a čistí jen minimální špinavý obdélník místo celé obrazovky, aby zbytečně nezatěžovala DWM kompozitor.
   useEffect(() => {
+    let prevDirty: { x: number; y: number; w: number; h: number } | null = null;
+
     const render = () => {
       rafIdRef.current = 0;
       const canvas = canvasRef.current;
@@ -176,14 +179,33 @@ export default function DesktopVideoFxOverlay() {
         if (canvas.width !== vw || canvas.height !== vh) {
           canvas.width = vw;
           canvas.height = vh;
+          prevDirty = null;
         }
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          ctx.clearRect(0, 0, vw, vh);
+          if (prevDirty) {
+            ctx.clearRect(prevDirty.x, prevDirty.y, prevDirty.w, prevDirty.h);
+          } else {
+            ctx.clearRect(0, 0, vw, vh);
+          }
+
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          const expandDirty = (x1: number, y1: number, x2: number, y2: number, pad: number) => {
+            minX = Math.min(minX, x1 - pad);
+            minY = Math.min(minY, y1 - pad);
+            maxX = Math.max(maxX, x2 + pad);
+            maxY = Math.max(maxY, y2 + pad);
+          };
 
           // 1. Dočasné živé kreslení
           for (const s of strokesRef.current) {
             if (s.points.length < 2) continue;
+            for (const pt of s.points) {
+              expandDirty(pt.x, pt.y, pt.x, pt.y, 24);
+            }
             let alpha = 1;
             if (s.finishedAt !== null) {
               const age = now - s.finishedAt;
@@ -237,6 +259,7 @@ export default function DesktopVideoFxOverlay() {
             const radius = 10 + p * 28;
             const alpha = 1 - p;
             const color = r.button === 'right' ? '#f59e0b' : '#3b82f6';
+            expandDirty(r.x - radius, r.y - radius, r.x + radius, r.y + radius, 8);
             ctx.save();
             ctx.globalAlpha = alpha * 0.9;
             ctx.strokeStyle = color;
@@ -270,6 +293,7 @@ export default function DesktopVideoFxOverlay() {
             const bh = 38;
             const bx = capLeft + (capW - bw) / 2;
             const by = capTop + capH - bh - 24;
+            expandDirty(bx, by, bx + bw, by + bh, 8);
 
             ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
             ctx.beginPath();
@@ -284,6 +308,16 @@ export default function DesktopVideoFxOverlay() {
             ctx.textBaseline = 'middle';
             ctx.fillText(badge.label, bx + bw / 2, by + bh / 2 + 1);
             ctx.restore();
+          }
+
+          if (minX <= maxX && minY <= maxY) {
+            const rx = Math.max(0, Math.floor(minX));
+            const ry = Math.max(0, Math.floor(minY));
+            const rw = Math.min(vw - rx, Math.ceil(maxX - rx));
+            const rh = Math.min(vh - ry, Math.ceil(maxY - ry));
+            prevDirty = rw > 0 && rh > 0 ? { x: rx, y: ry, w: rw, h: rh } : null;
+          } else {
+            prevDirty = { x: 0, y: 0, w: 1, h: 1 };
           }
         }
       }

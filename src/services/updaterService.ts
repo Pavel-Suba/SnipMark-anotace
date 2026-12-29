@@ -72,7 +72,7 @@ function getTauriEvent(): TauriEventApi | null {
   return w.__TAURI__?.event ?? null;
 }
 
-const FALLBACK_APP_VERSION = '1.2.6';
+const FALLBACK_APP_VERSION = '1.3.8';
 
 export function createInitialUpdateState(): UpdateState {
   return {
