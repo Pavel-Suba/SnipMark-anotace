@@ -133,6 +133,34 @@ export const VIDEO_FPS_PRESETS: Array<{
   },
 ];
 
+export type VideoExportFps = 6 | 15 | 30;
+
+export const VIDEO_EXPORT_FPS_PRESETS: Array<{
+  fps: VideoExportFps;
+  label: string;
+  description: string;
+  bitrateBps: number;
+}> = [
+  {
+    fps: 6,
+    label: 'E-mail',
+    description: 'Nejmenší soubor pro e-mail a dlouhé postupy (6 fps + silnější komprese)',
+    bitrateBps: 900_000,
+  },
+  {
+    fps: 15,
+    label: 'Úsporné',
+    description: 'Úspora místa pro Jira, Teams a hlášení chyb (15 fps)',
+    bitrateBps: 1_800_000,
+  },
+  {
+    fps: 30,
+    label: 'Standard',
+    description: 'Plná plynulost a standardní kvalita pro návody a ukázky (30 fps)',
+    bitrateBps: 3_500_000,
+  },
+];
+
 export type VideoAudioMode = 'none' | 'mic' | 'system' | 'both';
 
 export type VideoWebcamCorner = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
@@ -152,7 +180,7 @@ export interface VideoRecordingSettings {
 
 export const DEFAULT_VIDEO_RECORDING_SETTINGS: VideoRecordingSettings = {
   fps: 30,
-  audioMode: 'none',
+  audioMode: 'both',
   countdownSeconds: 3,
   highlightClicks: false,
   showKeystrokes: false,

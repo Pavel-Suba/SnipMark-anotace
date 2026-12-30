@@ -40,7 +40,7 @@ impl Default for VideoRecordingSettings {
     fn default() -> Self {
         Self {
             fps: 30,
-            audio_mode: "none".to_string(),
+            audio_mode: "both".to_string(),
             countdown_seconds: 3,
             highlight_clicks: false,
             show_keystrokes: false,
@@ -3833,10 +3833,18 @@ pub fn export_desktop_video_internal(
         filter_parts.push(gif_chain);
         cmd.args(["-filter_complex", &filter_parts.join(";"), "-map", "[gifout]", "-an"]);
     } else {
+        let export_fps = req.fps.clamp(6, 60);
         if !filter_parts.is_empty() {
-            cmd.args(["-filter_complex", &filter_parts.join(";"), "-map", &current_v]);
+            filter_parts.push(format!("{current_v}fps={export_fps}[vout]"));
+            cmd.args([
+                "-filter_complex",
+                &filter_parts.join(";"),
+                "-map",
+                "[vout]",
+            ]);
         } else {
-            cmd.args(["-map", "0:v:0"]);
+            let fps_filter = format!("fps={export_fps}");
+            cmd.args(["-map", "0:v:0", "-vf", fps_filter.as_str()]);
         }
 
         if req.mute_audio {
@@ -3846,11 +3854,18 @@ pub fn export_desktop_video_internal(
         }
 
         if ext == "webm" {
+            let (webm_crf, webm_audio_bitrate) = if export_fps <= 6 {
+                ("40", "48k")
+            } else if export_fps <= 15 {
+                ("36", "64k")
+            } else {
+                ("32", "96k")
+            };
             cmd.args([
                 "-c:v",
                 "libvpx-vp9",
                 "-crf",
-                "32",
+                webm_crf,
                 "-b:v",
                 "0",
                 "-deadline",
@@ -3859,10 +3874,16 @@ pub fn export_desktop_video_internal(
                 "4",
             ]);
             if !req.mute_audio {
-                cmd.args(["-c:a", "libopus", "-b:a", "96k"]);
+                cmd.args(["-c:a", "libopus", "-b:a", webm_audio_bitrate]);
             }
         } else {
-            let export_fps = req.fps.clamp(6, 60).to_string();
+            let (mp4_crf, mp4_audio_bitrate, gop_frames) = if export_fps <= 6 {
+                ("29", "64k", (export_fps * 4).to_string())
+            } else if export_fps <= 15 {
+                ("25", "96k", (export_fps * 2).to_string())
+            } else {
+                ("21", "128k", export_fps.to_string())
+            };
             cmd.args([
                 "-c:v",
                 "libx264",
@@ -3871,20 +3892,20 @@ pub fn export_desktop_video_internal(
                 "-threads",
                 "0",
                 "-crf",
-                "21",
+                mp4_crf,
                 "-pix_fmt",
                 "yuv420p",
                 "-fps_mode",
-                "vfr",
+                "cfr",
                 "-g",
-                &export_fps,
+                gop_frames.as_str(),
                 "-video_track_timescale",
                 "90000",
                 "-movflags",
                 "+faststart",
             ]);
             if !req.mute_audio {
-                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+                cmd.args(["-c:a", "aac", "-b:a", mp4_audio_bitrate]);
             }
         }
     }

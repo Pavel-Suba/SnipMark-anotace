@@ -24,12 +24,15 @@ import {
 import {
   BlurStyleMode,
   RecordedVideoSession,
+  VIDEO_EXPORT_FPS_PRESETS,
   VideoBlurRegion,
   VideoExportFormat,
+  VideoExportFps,
 } from '../types';
 import { isTauriDesktop } from '../services/captureService';
 import {
   downloadBlob,
+  estimateVideoExportSizeBytes,
   exportDesktopVideo,
   exportWebVideo,
   extractVideoFrameDataUrl,
@@ -90,6 +93,8 @@ export default function VideoEditor({
   const [exportFormat, setExportFormat] = useState<VideoExportFormat>(() =>
     isTauriDesktop() || isBrowserMp4RecordingSupported() ? 'mp4' : 'webm'
   );
+  const [videoExportFps, setVideoExportFps] = useState<VideoExportFps>(30);
+  const [gifExportFps, setGifExportFps] = useState<6 | 15>(15);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStage, setExportStage] = useState('');
@@ -106,6 +111,8 @@ export default function VideoEditor({
     setSelectedBlurId(null);
     setIsDrawBlurMode(false);
     setMuteAudio(false);
+    setVideoExportFps(30);
+    setGifExportFps(15);
     setIsExporting(false);
     setExportProgress(0);
     setExportStage('');
@@ -126,6 +133,38 @@ export default function VideoEditor({
   );
 
   const clipDuration = Math.max(0.1, trimEnd - trimStart);
+  const effectiveExportFps: VideoExportFps = exportFormat === 'gif' ? gifExportFps : videoExportFps;
+  const selectedExportPreset = useMemo(
+    () =>
+      VIDEO_EXPORT_FPS_PRESETS.find((p) => p.fps === effectiveExportFps) ??
+      VIDEO_EXPORT_FPS_PRESETS[2],
+    [effectiveExportFps]
+  );
+
+  const handleSelectExportFps = useCallback(
+    (nextFps: VideoExportFps) => {
+      if (exportFormat === 'gif') {
+        if (nextFps <= 15) {
+          setGifExportFps(nextFps === 6 ? 6 : 15);
+        }
+        return;
+      }
+      setVideoExportFps(nextFps);
+      setGifExportFps(nextFps === 6 ? 6 : 15);
+    },
+    [exportFormat]
+  );
+
+  const estimatedExportBytes = useMemo(() => {
+    if (!session) return 0;
+    return estimateVideoExportSizeBytes({
+      session,
+      clipDurationSec: clipDuration,
+      format: exportFormat,
+      exportFps: effectiveExportFps,
+      includeAudio: exportFormat !== 'gif' && !muteAudio && session.hasAudio,
+    });
+  }, [session, clipDuration, exportFormat, effectiveExportFps, muteAudio]);
 
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
@@ -416,7 +455,7 @@ export default function VideoEditor({
           format: exportFormat,
           trimStart,
           trimEnd,
-          fps: session.fps,
+          fps: effectiveExportFps,
           muteAudio,
           blurRegions,
           suggestedName: `${baseName}.${exportFormat}`,
@@ -439,6 +478,7 @@ export default function VideoEditor({
           format: exportFormat,
           trimStart,
           trimEnd,
+          fps: effectiveExportFps,
           muteAudio,
           blurRegions,
           onProgress: (pct, stage) => {
@@ -497,8 +537,8 @@ export default function VideoEditor({
                 Nahrajte obrazovku jako video nebo GIF
               </h2>
               <p className="text-xs text-slate-500 leading-relaxed">
-                Zvolte 6, 15, 30 nebo 60 fps, přidejte zvuk, zvýraznění kliknutí a kláves, a po
-                dotočení snadno ořízněte délku nebo trvale rozmažte citlivé údaje.
+                Přidejte mikrofon či systémový zvuk, zvýraznění kliknutí a kláves, a po dotočení
+                snadno ořízněte délku nebo trvale rozmažte citlivé údaje.
               </p>
             </div>
             <div className="flex items-center justify-center gap-2.5 pt-1">
@@ -1193,6 +1233,66 @@ export default function VideoEditor({
               })}
             </div>
 
+            {/* Výběr velikosti a snímkové frekvence exportu (6 / 15 / 30 fps) */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-700">
+                  Velikost a plynulost
+                </span>
+                {exportFormat === 'gif' && (
+                  <span className="text-[10px] text-slate-400">GIF max. 15 fps</span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {VIDEO_EXPORT_FPS_PRESETS.map((preset) => {
+                  const disabledByGif = exportFormat === 'gif' && preset.fps > 15;
+                  const active = effectiveExportFps === preset.fps && !disabledByGif;
+                  return (
+                    <button
+                      key={preset.fps}
+                      type="button"
+                      disabled={isExporting || disabledByGif}
+                      onClick={() => handleSelectExportFps(preset.fps)}
+                      title={
+                        disabledByGif
+                          ? 'Animovaný GIF podporuje maximálně 15 fps'
+                          : preset.description
+                      }
+                      className={`flex flex-col items-center justify-center px-2 py-2 rounded-lg border text-center transition-colors ${
+                        disabledByGif
+                          ? 'bg-slate-50 border-slate-200 text-slate-300 cursor-not-allowed'
+                          : active
+                          ? 'bg-blue-50 border-blue-400 text-blue-800 shadow-xs cursor-pointer'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer'
+                      }`}
+                    >
+                      <span className="font-mono tabular-nums text-xs font-semibold">
+                        {preset.fps} fps
+                      </span>
+                      <span
+                        className={`text-[10px] leading-tight mt-0.5 ${
+                          disabledByGif
+                            ? 'text-slate-300'
+                            : active
+                            ? 'text-blue-600 font-medium'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {preset.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                {exportFormat === 'gif'
+                  ? effectiveExportFps <= 6
+                    ? 'Nejmenší animovaný GIF pro e-mail a dlouhé postupy (6 fps)'
+                    : 'Plynulý animovaný GIF pro dokumentaci a Jira (strop 15 fps)'
+                  : selectedExportPreset.description}
+              </p>
+            </div>
+
             <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-1 text-[11px] text-slate-600">
               <div className="flex justify-between">
                 <span>Délka výsledku:</span>
@@ -1203,7 +1303,15 @@ export default function VideoEditor({
               <div className="flex justify-between">
                 <span>Snímková frekvence:</span>
                 <span className="font-mono tabular-nums font-semibold text-slate-900">
-                  {exportFormat === 'gif' ? `${Math.min(session.fps, 12)} fps (GIF)` : `${session.fps} fps`}
+                  {exportFormat === 'gif'
+                    ? `${effectiveExportFps} fps (GIF)`
+                    : `${effectiveExportFps} fps · ${selectedExportPreset.label}`}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>Odhad velikosti:</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-900">
+                  ~{formatFileSize(estimatedExportBytes)}
                 </span>
               </div>
               <div className="flex justify-between">

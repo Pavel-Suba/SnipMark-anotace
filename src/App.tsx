@@ -15,16 +15,21 @@ import {
   captureSystemScreen,
   getImageDimensions,
   isTauriDesktop,
+  listenDesktopEvent,
   listenForDesktopCaptures,
   startDesktopCaptureSession,
   waitWithCountdown,
 } from './services/captureService';
 import {
   discardDesktopVideo,
+  isValidVideoAudioMode,
   listenForDesktopVideoError,
   listenForDesktopVideoReady,
+  loadSavedVideoAudioMode,
+  saveVideoAudioMode,
   startDesktopVideoCaptureSession,
   takePendingDesktopVideo,
+  VIDEO_AUDIO_MODE_STORAGE_KEY,
   WebRecorderLiveState,
   WebVideoRecorder,
 } from './services/videoService';
@@ -104,9 +109,11 @@ export default function App() {
   const [updateState, setUpdateState] = useState<UpdateState>(() => createInitialUpdateState());
   const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState<boolean>(false);
-  const [videoSettings, setVideoSettings] = useState<VideoRecordingSettings>(
-    DEFAULT_VIDEO_RECORDING_SETTINGS
-  );
+  const [videoSettings, setVideoSettings] = useState<VideoRecordingSettings>(() => ({
+    ...DEFAULT_VIDEO_RECORDING_SETTINGS,
+    fps: 30,
+    audioMode: loadSavedVideoAudioMode(),
+  }));
   const [videoDialogOpen, setVideoDialogOpen] = useState<boolean>(false);
   const [recordedVideo, setRecordedVideo] = useState<RecordedVideoSession | null>(null);
   const [webRecorderState, setWebRecorderState] = useState<WebRecorderLiveState>({
@@ -386,6 +393,26 @@ export default function App() {
     const unlistenError = listenForDesktopVideoError((msg) => {
       notify(msg, 'error');
     });
+    const unlistenOverlayVideoSettings = listenDesktopEvent<VideoRecordingSettings>(
+      'snipmark://overlay-video-settings',
+      (nextSettings) => {
+        if (nextSettings && isValidVideoAudioMode(nextSettings.audioMode)) {
+          saveVideoAudioMode(nextSettings.audioMode);
+          setVideoSettings((prev) => ({
+            ...prev,
+            fps: 30,
+            audioMode: nextSettings.audioMode,
+          }));
+        }
+      }
+    );
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === VIDEO_AUDIO_MODE_STORAGE_KEY && isValidVideoAudioMode(e.newValue)) {
+        const nextAudioMode = e.newValue;
+        setVideoSettings((prev) => ({ ...prev, fps: 30, audioMode: nextAudioMode }));
+      }
+    };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -395,15 +422,24 @@ export default function App() {
 
     checkPendingVideo();
     window.addEventListener('focus', checkPendingVideo);
+    window.addEventListener('storage', handleStorage);
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       unlistenReady();
       unlistenError();
+      unlistenOverlayVideoSettings();
       window.removeEventListener('focus', checkPendingVideo);
+      window.removeEventListener('storage', handleStorage);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [isEmbedMode, isDesktopSubWindow, notify]);
+
+  const handleVideoSettingsChange = useCallback((next: VideoRecordingSettings) => {
+    const normalized: VideoRecordingSettings = { ...next, fps: 30 };
+    saveVideoAudioMode(normalized.audioMode);
+    setVideoSettings(normalized);
+  }, []);
 
   // Úklid běžícího webového záznamníku při zavření aplikace
   useEffect(() => {
@@ -419,7 +455,9 @@ export default function App() {
   const handleStartDesktopVideo = useCallback(
     async (settings: VideoRecordingSettings): Promise<boolean> => {
       try {
-        await startDesktopVideoCaptureSession(settings);
+        const normalized: VideoRecordingSettings = { ...settings, fps: 30 };
+        saveVideoAudioMode(normalized.audioMode);
+        await startDesktopVideoCaptureSession(normalized);
         return true;
       } catch (err) {
         notify(
@@ -436,13 +474,15 @@ export default function App() {
 
   const handleStartWebVideo = useCallback(
     async (settings: VideoRecordingSettings) => {
+      const normalized: VideoRecordingSettings = { ...settings, fps: 30 };
+      saveVideoAudioMode(normalized.audioMode);
       if (webRecorderRef.current) {
         webRecorderRef.current.cancel();
         webRecorderRef.current = null;
       }
 
       const recorder = new WebVideoRecorder({
-        settings,
+        settings: normalized,
         onStateChange: (next) => setWebRecorderState(next),
         onCompleted: (session) => {
           webRecorderRef.current = null;
@@ -1043,7 +1083,7 @@ export default function App() {
       <VideoRecordingDialog
         open={videoDialogOpen}
         settings={videoSettings}
-        onSettingsChange={setVideoSettings}
+        onSettingsChange={handleVideoSettingsChange}
         onClose={() => setVideoDialogOpen(false)}
         onStartDesktopCapture={handleStartDesktopVideo}
         onStartWebRecording={(s) => void handleStartWebVideo(s)}

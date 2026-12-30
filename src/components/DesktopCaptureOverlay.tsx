@@ -4,19 +4,14 @@ import {
   AppWindow,
   Check,
   Crop,
-  Mic,
   Monitor,
   ScrollText,
   Search,
   Video,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import {
   DEFAULT_VIDEO_RECORDING_SETTINGS,
-  VIDEO_FPS_PRESETS,
-  VideoAudioMode,
   VideoRecordingSettings,
 } from '../types';
 import {
@@ -38,9 +33,13 @@ import {
   commitDesktopVideoMonitor,
   commitDesktopVideoRegion,
   commitDesktopVideoWindow,
+  isValidVideoAudioMode,
+  loadSavedVideoAudioMode,
+  saveVideoAudioMode,
   setDesktopOverlayVideoMode,
   updateDesktopVideoSettings,
 } from '../services/videoService';
+import VideoAudioToggleButtons from './VideoAudioToggleButtons';
 
 interface DesktopCaptureOverlayProps {
   monitorId: number;
@@ -64,9 +63,11 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
   const [showWindowList, setShowWindowList] = useState(true);
   const [scrollWindowEnabled, setScrollWindowEnabled] = useState(false);
   const [videoModeEnabled, setVideoModeEnabled] = useState(false);
-  const [videoSettings, setVideoSettings] = useState<VideoRecordingSettings>(
-    DEFAULT_VIDEO_RECORDING_SETTINGS
-  );
+  const [videoSettings, setVideoSettings] = useState<VideoRecordingSettings>(() => ({
+    ...DEFAULT_VIDEO_RECORDING_SETTINGS,
+    fps: 30,
+    audioMode: loadSavedVideoAudioMode(),
+  }));
   const [isCommitting, setIsCommitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -89,8 +90,19 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
         }
         setScrollWindowEnabled(Boolean(data.scrollWindowEnabled));
         setVideoModeEnabled(Boolean(data.videoModeEnabled));
-        if (data.videoSettings) {
-          setVideoSettings(data.videoSettings);
+        const savedAudioMode = loadSavedVideoAudioMode();
+        const baseSettings = data.videoSettings ?? DEFAULT_VIDEO_RECORDING_SETTINGS;
+        const mergedSettings: VideoRecordingSettings = {
+          ...baseSettings,
+          fps: 30,
+          audioMode: savedAudioMode,
+        };
+        setVideoSettings(mergedSettings);
+        if (
+          baseSettings.audioMode !== savedAudioMode ||
+          baseSettings.fps !== 30
+        ) {
+          updateDesktopVideoSettings(mergedSettings).catch(() => {});
         }
         const primary = data.monitors.find((m) => m.isPrimary) ?? data.monitors[0];
         if (primary) {
@@ -162,8 +174,9 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
     const unlistenVideoSettings = listenDesktopEvent<VideoRecordingSettings>(
       'snipmark://overlay-video-settings',
       (nextSettings) => {
-        if (nextSettings && typeof nextSettings.fps === 'number') {
-          setVideoSettings(nextSettings);
+        if (nextSettings && isValidVideoAudioMode(nextSettings.audioMode)) {
+          saveVideoAudioMode(nextSettings.audioMode);
+          setVideoSettings({ ...nextSettings, fps: 30 });
         }
       }
     );
@@ -286,7 +299,8 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
 
   const handleUpdateVideoSettings = useCallback((patch: Partial<VideoRecordingSettings>) => {
     setVideoSettings((prev) => {
-      const next = { ...prev, ...patch };
+      const next: VideoRecordingSettings = { ...prev, ...patch, fps: 30 };
+      saveVideoAudioMode(next.audioMode);
       updateDesktopVideoSettings(next).catch(() => {});
       return next;
     });
@@ -760,6 +774,17 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
               </span>
             </button>
 
+            {/* Dvě kompaktní ikony zvuku (Mikrofon + Systémový zvuk) při zapnutém režimu Video */}
+            {videoModeEnabled && (
+              <VideoAudioToggleButtons
+                audioMode={videoSettings.audioMode}
+                onChange={(audioMode) => handleUpdateVideoSettings({ audioMode })}
+                disabled={isCommitting}
+                theme="dark"
+                size="compact"
+              />
+            )}
+
             {/* Výběr monitoru (při více monitorech) nebo stručná informace o monitoru */}
             {initData.monitors.length > 1 && (
               <>
@@ -837,61 +862,11 @@ export default function DesktopCaptureOverlay({ monitorId }: DesktopCaptureOverl
             </button>
           </div>
 
-          {/* Rychlá lišta nastavení videa (FPS 6/15/30/60 + zvuk) při aktivním režimu Video */}
-          {videoModeEnabled && (
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/95 border border-rose-500/40 shadow-xl text-xs text-slate-200">
-              <span className="text-[11px] font-semibold text-rose-300">FPS:</span>
-              <div className="flex items-center gap-1">
-                {VIDEO_FPS_PRESETS.map((p) => (
-                  <button
-                    key={p.fps}
-                    type="button"
-                    onClick={() => handleUpdateVideoSettings({ fps: p.fps })}
-                    title={p.description}
-                    className={`px-2 py-0.5 rounded font-mono tabular-nums text-[11px] font-semibold transition-colors cursor-pointer ${
-                      videoSettings.fps === p.fps
-                        ? 'bg-rose-600 text-white'
-                        : 'bg-slate-800 text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {p.fps}
-                  </button>
-                ))}
-              </div>
-              <div className="w-px h-4 bg-slate-700" />
-              <span className="text-[11px] font-semibold text-slate-400">Zvuk:</span>
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    ['none', 'Bez', VolumeX],
-                    ['mic', 'Mikrofon', Mic],
-                    ['system', 'Systém', Volume2],
-                    ['both', 'Obojí', Volume2],
-                  ] as Array<[VideoAudioMode, string, typeof Mic]>
-                ).map(([m, label, Icon]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => handleUpdateVideoSettings({ audioMode: m })}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                      videoSettings.audioMode === m
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-slate-800 text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <Icon className="w-3 h-3" />
-                    <span>{label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
           {/* Stručná nápověda podle režimu */}
           {mode === 'region' && (
             <div className="px-3 py-1 rounded-md bg-slate-900/85 border border-slate-800 text-[11px] text-slate-300 whitespace-nowrap">
               {videoModeEnabled
-                ? `Táhněte myší pro výběr oblasti videa (${videoSettings.fps} fps) · Esc zruší`
+                ? 'Táhněte myší pro výběr oblasti videa · Esc zruší'
                 : 'Táhněte myší na libovolném monitoru pro výřez oblasti · Esc nebo pravý klik zruší'}
             </div>
           )}

@@ -16,12 +16,10 @@ import {
   Square,
   Video,
   Volume2,
-  VolumeX,
+  VolumeOff,
   X,
 } from 'lucide-react';
 import {
-  VIDEO_FPS_PRESETS,
-  VideoAudioMode,
   VideoRecordingSettings,
   VideoWebcamCorner,
 } from '../types';
@@ -33,6 +31,7 @@ import {
   formatFileSize,
   WebRecorderLiveState,
 } from '../services/videoService';
+import VideoAudioToggleButtons from './VideoAudioToggleButtons';
 
 interface VideoRecordingDialogProps {
   open: boolean;
@@ -160,82 +159,26 @@ export function VideoRecordingDialog({
             </div>
           )}
 
-          {/* 1. Předvolba kvality a FPS (6 / 15 / 30 / 60 fps) */}
-          <div className="space-y-2">
-            <label className="text-xs font-semibold text-slate-900 block">
-              Předvolba kvality a snímkové frekvence (FPS)
-            </label>
-            <div className="grid grid-cols-2 gap-2">
-              {VIDEO_FPS_PRESETS.map((preset) => {
-                const active = settings.fps === preset.fps;
-                return (
-                  <button
-                    key={preset.fps}
-                    type="button"
-                    onClick={() => update({ fps: preset.fps })}
-                    className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-blue-50 border-blue-500 ring-1 ring-blue-500/30'
-                        : 'bg-white border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`text-xs font-semibold ${
-                          active ? 'text-blue-900' : 'text-slate-900'
-                        }`}
-                      >
-                        {preset.label}
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded font-mono tabular-nums text-[10px] font-semibold ${
-                          active
-                            ? 'bg-blue-600 text-white'
-                            : 'bg-slate-100 text-slate-600'
-                        }`}
-                      >
-                        {preset.fps} fps
-                      </span>
-                    </div>
-                    <p className="mt-1 text-[11px] text-slate-500 leading-snug">
-                      {preset.description}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 2. Zvuk + Odpočet */}
+          {/* 1. Zvuk + Odpočet */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <label className="text-xs font-semibold text-slate-900 block">Zvuková stopa</label>
-              <div className="grid grid-cols-2 gap-1.5">
-                {(
-                  [
-                    ['none', 'Bez zvuku', VolumeX],
-                    ['mic', 'Mikrofon', Mic],
-                    ['system', 'Systém', Volume2],
-                    ['both', 'Obojí', Volume2],
-                  ] as Array<[VideoAudioMode, string, typeof Mic]>
-                ).map(([mode, label, Icon]) => {
-                  const active = settings.audioMode === mode;
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => update({ audioMode: mode })}
-                      className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5 shrink-0" />
-                      <span>{label}</span>
-                    </button>
-                  );
-                })}
+              <div className="flex items-center gap-2.5">
+                <VideoAudioToggleButtons
+                  audioMode={settings.audioMode}
+                  onChange={(audioMode) => update({ audioMode })}
+                  theme="light"
+                  size="regular"
+                />
+                <span className="text-[11px] text-slate-500 leading-snug">
+                  {settings.audioMode === 'both'
+                    ? 'Mikrofon i systémový zvuk'
+                    : settings.audioMode === 'mic'
+                    ? 'Pouze mikrofon'
+                    : settings.audioMode === 'system'
+                    ? 'Pouze systémový zvuk'
+                    : 'Bez zvuku'}
+                </span>
               </div>
               {isDesktop &&
                 ffmpegInfo?.available &&
@@ -700,7 +643,7 @@ export function WebRecordingFloatingHud({
               {formatDuration(state.elapsedMs / 1000)}
             </span>
             <span className="font-mono tabular-nums text-[10px] text-slate-400">
-              {state.fps} fps · {formatFileSize(state.estimatedBytes)}
+              {formatFileSize(state.estimatedBytes)}
             </span>
           </div>
 
@@ -732,11 +675,11 @@ export function WebRecordingFloatingHud({
             <button
               type="button"
               onClick={onToggleMic}
-              title={state.micEnabled ? 'Ztlumit mikrofon' : 'Zapnout mikrofon'}
+              title={state.micEnabled ? 'Mikrofon (zapnuto)' : 'Mikrofon (vypnuto)'}
               className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
                 state.micEnabled
-                  ? 'bg-slate-800 text-emerald-400 hover:bg-slate-700'
-                  : 'bg-rose-950/80 text-rose-400 hover:bg-rose-900'
+                  ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                  : 'bg-slate-800/70 text-slate-500 hover:text-slate-300'
               }`}
             >
               {state.micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
@@ -748,17 +691,21 @@ export function WebRecordingFloatingHud({
             <button
               type="button"
               onClick={onToggleSystemAudio}
-              title={state.systemAudioEnabled ? 'Ztlumit systémový zvuk' : 'Zapnout systémový zvuk'}
+              title={
+                state.systemAudioEnabled
+                  ? 'Systémový zvuk (zapnuto)'
+                  : 'Systémový zvuk (vypnuto)'
+              }
               className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
                 state.systemAudioEnabled
-                  ? 'bg-slate-800 text-blue-400 hover:bg-slate-700'
-                  : 'bg-rose-950/80 text-rose-400 hover:bg-rose-900'
+                  ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                  : 'bg-slate-800/70 text-slate-500 hover:text-slate-300'
               }`}
             >
               {state.systemAudioEnabled ? (
                 <Volume2 className="w-4 h-4" />
               ) : (
-                <VolumeX className="w-4 h-4" />
+                <VolumeOff className="w-4 h-4" />
               )}
             </button>
           )}

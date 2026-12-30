@@ -126,7 +126,7 @@ export default function DesktopVideoHud() {
               {formatDuration((status?.elapsedMs ?? 0) / 1000)}
             </span>
             <span className="font-mono tabular-nums text-[10px] text-slate-400 whitespace-nowrap">
-              {status?.fps ?? 30} fps · {formatFileSize(status?.fileSizeBytes ?? 0)}
+              {formatFileSize(status?.fileSizeBytes ?? 0)}
             </span>
           </div>
         )}

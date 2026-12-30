@@ -1,15 +1,112 @@
 import {
+  DEFAULT_VIDEO_RECORDING_SETTINGS,
   DesktopVideoInputFxEvent,
   DesktopVideoReadyPayload,
   DesktopVideoStatus,
   RecordedVideoSession,
   VIDEO_FPS_PRESETS,
+  VideoAudioMode,
   VideoBlurRegion,
   VideoExportFormat,
+  VideoExportFps,
   VideoRecordingSettings,
 } from '../types';
 import { DesktopRegionRatio, isTauriDesktop, listenDesktopEvent } from './captureService';
 import { encodeAnimatedGif, GifFrameInput } from './gifEncoder';
+
+export const VIDEO_AUDIO_MODE_STORAGE_KEY = 'snipmark_video_audio_mode_v1';
+
+export function isValidVideoAudioMode(value: unknown): value is VideoAudioMode {
+  return value === 'none' || value === 'mic' || value === 'system' || value === 'both';
+}
+
+export function loadSavedVideoAudioMode(): VideoAudioMode {
+  if (typeof window === 'undefined') {
+    return DEFAULT_VIDEO_RECORDING_SETTINGS.audioMode;
+  }
+  try {
+    const raw = window.localStorage.getItem(VIDEO_AUDIO_MODE_STORAGE_KEY);
+    if (isValidVideoAudioMode(raw)) {
+      return raw;
+    }
+  } catch {
+    // localStorage nemusí být dostupné v omezeném kontextu
+  }
+  return DEFAULT_VIDEO_RECORDING_SETTINGS.audioMode;
+}
+
+export function saveVideoAudioMode(audioMode: VideoAudioMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(VIDEO_AUDIO_MODE_STORAGE_KEY, audioMode);
+  } catch {
+    // Ignorujeme chybu zápisu (např. plné úložiště / anonymní režim)
+  }
+}
+
+export function getVideoAudioFlags(audioMode: VideoAudioMode): { mic: boolean; system: boolean } {
+  return {
+    mic: audioMode === 'mic' || audioMode === 'both',
+    system: audioMode === 'system' || audioMode === 'both',
+  };
+}
+
+export function combineVideoAudioFlags(mic: boolean, system: boolean): VideoAudioMode {
+  if (mic && system) return 'both';
+  if (mic) return 'mic';
+  if (system) return 'system';
+  return 'none';
+}
+
+/**
+ * Orientační odhad velikosti výsledného exportovaného videa/GIFu podle reálné velikosti záznamu,
+ * délky oříznutého úseku, formátu, zvolených 6/15/30 fps a zvukové stopy.
+ */
+export function estimateVideoExportSizeBytes(params: {
+  session: RecordedVideoSession;
+  clipDurationSec: number;
+  format: VideoExportFormat;
+  exportFps: VideoExportFps;
+  includeAudio: boolean;
+}): number {
+  const { session, clipDurationSec, format, exportFps, includeAudio } = params;
+  const dur = Math.max(0.1, clipDurationSec);
+
+  if (format === 'gif') {
+    const gifFps = Math.min(exportFps, 15);
+    const outW = Math.min(900, Math.max(160, session.width || 1280));
+    const aspect = (session.height || 720) / Math.max(1, session.width || 1280);
+    const outH = Math.max(90, Math.round(outW * aspect));
+    const bytesPerFrame = Math.max(12_000, outW * outH * 0.08);
+    return Math.round(bytesPerFrame * gifFps * dur);
+  }
+
+  const mp4VideoFactor = exportFps <= 6 ? 0.22 : exportFps <= 15 ? 0.48 : 1.0;
+  const formatFactor = format === 'webm' ? 0.78 : 1.0;
+
+  let baseVideoBytesPerSec: number;
+  if (session.sizeBytes > 0 && session.durationSec > 0.1) {
+    const totalBps = session.sizeBytes / session.durationSec;
+    const srcAudioBps = session.hasAudio ? 16_000 : 0;
+    const srcFpsRatio = Math.max(0.2, Math.min(2, 30 / Math.max(6, session.fps || 30)));
+    baseVideoBytesPerSec = Math.max(18_000, (totalBps - srcAudioBps) * srcFpsRatio);
+  } else {
+    baseVideoBytesPerSec = 150_000;
+  }
+
+  const estimatedVideoBytes = baseVideoBytesPerSec * mp4VideoFactor * formatFactor * dur;
+
+  let audioBytesPerSec = 0;
+  if (includeAudio && session.hasAudio) {
+    if (format === 'webm') {
+      audioBytesPerSec = exportFps <= 6 ? 6_000 : exportFps <= 15 ? 8_000 : 12_000;
+    } else {
+      audioBytesPerSec = exportFps <= 6 ? 8_000 : exportFps <= 15 ? 12_000 : 16_000;
+    }
+  }
+
+  return Math.max(16_000, Math.round(estimatedVideoBytes + audioBytesPerSec * dur));
+}
 
 export interface EphemeralStroke {
   id: number;
@@ -326,6 +423,7 @@ export async function exportWebVideo(options: {
   format: VideoExportFormat;
   trimStart: number;
   trimEnd: number;
+  fps?: number;
   muteAudio: boolean;
   blurRegions: VideoBlurRegion[];
   gifMaxWidth?: number;
@@ -337,6 +435,7 @@ export async function exportWebVideo(options: {
     format,
     trimStart,
     trimEnd,
+    fps,
     muteAudio,
     blurRegions,
     gifMaxWidth = 860,
@@ -344,17 +443,22 @@ export async function exportWebVideo(options: {
     signal,
   } = options;
 
+  const targetFps = Math.max(6, Math.min(60, Math.round(fps ?? session.fps ?? 30)));
+  const sourceFps = Math.max(6, Math.min(60, Math.round(session.fps || 30)));
+  const needsFpsChange = Math.abs(targetFps - sourceFps) >= 1;
+
   const hasTrim = trimStart > 0.08 || trimEnd < Math.max(0.1, session.durationSec - 0.08);
   const hasBlur = blurRegions.length > 0;
   const isSourceMp4 = session.mimeType.includes('mp4');
   const isSourceWebm = session.mimeType.includes('webm');
 
-  // Rychlá cesta bez překódování, pokud nejsou žádné úpravy a formát sedí
+  // Rychlá cesta bez překódování, pokud nejsou žádné úpravy a formát i FPS sedí
   if (
     format !== 'gif' &&
     !hasTrim &&
     !hasBlur &&
     !muteAudio &&
+    !needsFpsChange &&
     session.blob &&
     ((format === 'mp4' && isSourceMp4) || (format === 'webm' && isSourceWebm))
   ) {
@@ -392,8 +496,8 @@ export async function exportWebVideo(options: {
     const outW = Math.max(2, Math.round(srcW * scale) & ~1);
     const outH = Math.max(2, Math.round(srcH * scale) & ~1);
 
-    const gifFps = Math.min(Math.max(4, session.fps || 12), 12);
-    const maxFrames = 180; // ochrana prohlížeče u dlouhých videí (~15 s při 12 fps)
+    const gifFps = Math.min(Math.max(4, targetFps), 15);
+    const maxFrames = 180; // ochrana prohlížeče u dlouhých videí
     const rawFrameCount = Math.max(2, Math.ceil(clipDuration * gifFps));
     const frameCount = Math.min(maxFrames, rawFrameCount);
     const stepSec = clipDuration / frameCount;
@@ -434,10 +538,9 @@ export async function exportWebVideo(options: {
     return { blob: gifBlob, extension: 'gif', mimeType: 'image/gif' };
   }
 
-  // MP4 / WebM re-encoding přes skryté plátno + MediaRecorder (trvalé zapečení ořezu a rozmazání)
+  // MP4 / WebM re-encoding přes skryté plátno + MediaRecorder (trvalé zapečení ořezu, FPS a rozmazání)
   const outW = (video.videoWidth || session.width || 1280) & ~1;
   const outH = (video.videoHeight || session.height || 720) & ~1;
-  const targetFps = Math.max(6, Math.min(60, session.fps || 30));
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
